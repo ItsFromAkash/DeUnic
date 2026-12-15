@@ -131,10 +131,11 @@ make test-core
 
 ### GitHub Actions
 
-The Linux CI workflow runs on every push and pull request. It builds the Linux
-desktop application, runs the shared C++ core tests, and lints the UI. To see
-the result, open the repository on GitHub and select the **Actions** tab. The
-workflow builds the app but does not launch its graphical window.
+The desktop CI workflow runs on every push and pull request. It builds the
+Linux and Windows desktop applications, runs the shared C++ core tests, and
+lints the UI. To see the result, open the repository on GitHub and select the
+**Actions** tab. The workflow builds the apps but does not launch their
+graphical windows.
 
 ## Data and security notes
 

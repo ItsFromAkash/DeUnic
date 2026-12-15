@@ -2,6 +2,11 @@
 setlocal
 cd /d "%~dp0.."
 
+if not "%~1"=="" if /I not "%~1"=="--build-only" (
+  echo Usage: %~nx0 [--build-only] 1>&2
+  exit /b 2
+)
+
 if not exist "third_party\cef\include\cef_app.h" (
   py scripts\download_cef.py windows
   if errorlevel 1 exit /b %errorlevel%
@@ -22,4 +27,5 @@ cmake -S . -B build\windows -A x64 ^
 if errorlevel 1 exit /b %errorlevel%
 cmake --build build\windows --config Release --parallel
 if errorlevel 1 exit /b %errorlevel%
+if /I "%~1"=="--build-only" exit /b 0
 start "" build\windows\Release\deunic.exe
