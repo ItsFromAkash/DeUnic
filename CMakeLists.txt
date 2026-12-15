@@ -42,6 +42,7 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
     set(DEUNIC_DESKTOP_SOURCES
         desktop/src/DeUnicCefApp.cpp
         desktop/src/DesktopStorage.cpp
+        desktop/src/FileDialog.cpp
     )
     if(DEUNIC_BUILD_LINUX)
         if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -49,6 +50,10 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
         endif()
         list(APPEND DEUNIC_DESKTOP_SOURCES desktop/src/main_linux.cpp)
         add_executable(deunic ${DEUNIC_DESKTOP_SOURCES})
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+        target_include_directories(deunic PRIVATE ${GTK3_INCLUDE_DIRS})
+        target_link_libraries(deunic PRIVATE ${GTK3_LIBRARIES})
         target_link_libraries(deunic PRIVATE deunic_core libcef_dll_wrapper cef_lib
             ${CEF_STANDARD_LIBS} SQLite::SQLite3 OpenSSL::Crypto)
         set_target_properties(deunic PROPERTIES
@@ -63,7 +68,7 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
         list(APPEND DEUNIC_DESKTOP_SOURCES desktop/src/main_win.cpp)
         add_executable(deunic WIN32 ${DEUNIC_DESKTOP_SOURCES})
         target_link_libraries(deunic PRIVATE deunic_core libcef_dll_wrapper cef_lib
-            ${CEF_STANDARD_LIBS} SQLite::SQLite3 OpenSSL::Crypto)
+            ${CEF_STANDARD_LIBS} SQLite::SQLite3 OpenSSL::Crypto ole32 shell32 uuid)
     endif()
 
     target_include_directories(deunic PRIVATE

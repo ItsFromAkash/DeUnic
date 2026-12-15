@@ -1,6 +1,7 @@
 #include "DeUnicCefApp.h"
 
 #include "DesktopStorage.h"
+#include "FileDialog.h"
 #include "cef_browser.h"
 #include "cef_browser_view.h"
 #include "cef_command_line.h"
@@ -9,19 +10,30 @@
 #include "cef_load_handler.h"
 #include "cef_parser.h"
 #include "cef_request_handler.h"
+#include "cef_task.h"
 #include "cef_values.h"
 #include "cef_window.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cctype>
 #include <iostream>
+#include <chrono>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <sstream>
+
+#if defined(__linux__)
+#include <unistd.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace {
 
-constexpr cef_color_t kAppBackgroundColor = CefColorSetARGB(255, 247, 248, 252);
+constexpr cef_color_t kAppBackgroundColor = CefColorSetARGB(255, 10, 10, 10);
 
 std::string makeFileUrl(const std::filesystem::path& path) {
     std::string filePath = std::filesystem::absolute(path).generic_string();
@@ -60,11 +72,62 @@ bool isUtilityProcess(const CefMainArgs& args) {
     }
     return false;
 }
+
+std::string deviceDisplayName() {
+    char host[256]{};
+    if (::gethostname(host, sizeof(host) - 1) == 0 && host[0] != '\0')
+        return host;
+    return "DeUnic Linux";
+}
+#elif defined(_WIN32)
+std::string deviceDisplayName() {
+    char host[256]{};
+    DWORD size = sizeof(host);
+    if (::GetComputerNameA(host, &size) && host[0] != '\0')
+        return host;
+    return "DeUnic Windows";
+}
+#else
+std::string deviceDisplayName() { return "DeUnic Device"; }
 #endif
 
-} // namespace
+std::string cefWriteJson(CefRefPtr<CefDictionaryValue> dictionary) {
+    CefRefPtr<CefValue> value = CefValue::Create();
+    value->SetDictionary(dictionary);
+    return CefWriteJSON(value, JSON_WRITER_DEFAULT);
+}
 
-namespace {
+CefRefPtr<CefDictionaryValue> deviceToDictionary(const deunic::SharingDevice& device,
+                                                  bool paired) {
+    CefRefPtr<CefDictionaryValue> item = CefDictionaryValue::Create();
+    item->SetString("id", device.id);
+    item->SetString("name", device.name);
+    item->SetString("platform", device.platform);
+    item->SetString("address", device.address);
+    item->SetInt("transferPort", device.transferPort);
+    item->SetString("fingerprint", device.fingerprint);
+    item->SetBool("paired", paired);
+    return item;
+}
+
+std::vector<std::string> stringListField(CefRefPtr<CefDictionaryValue> object,
+                                         const char* key) {
+    std::vector<std::string> result;
+    CefRefPtr<CefListValue> list = object->GetList(key);
+    if (!list) return result;
+    for (size_t i = 0; i < list->GetSize(); ++i)
+        result.push_back(list->GetString(i).ToString());
+    return result;
+}
+
+std::filesystem::path homeDirectory() {
+#if defined(_WIN32)
+    const char* home = std::getenv("USERPROFILE");
+#else
+    const char* home = std::getenv("HOME");
+#endif
+    return home ? std::filesystem::path(home) : std::filesystem::current_path();
+}
 
 class CompleteAuthTask final : public CefTask {
 public:
@@ -75,9 +138,7 @@ public:
         CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
         reply->SetBool("success", result_.success);
         reply->SetString("message", result_.message);
-        CefRefPtr<CefValue> replyValue = CefValue::Create();
-        replyValue->SetDictionary(reply);
-        callback_->Success(CefWriteJSON(replyValue, JSON_WRITER_DEFAULT));
+        callback_->Success(cefWriteJson(reply));
     }
 private:
     CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
@@ -127,7 +188,97 @@ private:
     IMPLEMENT_REFCOUNTING(AsyncAuthTask);
 };
 
+class CompleteJsonTask final : public CefTask {
+public:
+    CompleteJsonTask(CefRefPtr<CefMessageRouterBrowserSide::Callback> callback,
+                     std::string json, bool success)
+        : callback_(std::move(callback)), json_(std::move(json)), success_(success) {}
+    void Execute() override {
+        if (success_)
+            callback_->Success(json_);
+        else
+            callback_->Failure(-5, json_);
+    }
+private:
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    std::string json_;
+    bool success_;
+    IMPLEMENT_REFCOUNTING(CompleteJsonTask);
+};
+
+class AsyncProbeTask final : public CefTask {
+public:
+    AsyncProbeTask(deunic::TransferManager& manager,
+                   DeUnicSharingStatePtr state,
+                   std::string address,
+                   std::uint16_t port,
+                   CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
+        : manager_(manager),
+          state_(std::move(state)),
+          address_(std::move(address)),
+          port_(port),
+          callback_(std::move(callback)) {}
+    void Execute() override {
+        deunic::SharingDevice device;
+        const bool ok = manager_.probeManualPeer(address_, port_, device);
+        if (!ok) {
+            CefPostTask(TID_UI, new CompleteJsonTask(callback_,
+                                                     "Could not reach device at " + address_, false));
+            return;
+        }
+        manager_.addManualPeer(device);
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->manualPeers[device.id] = device;
+        }
+        CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+        reply->SetDictionary("device", deviceToDictionary(device, manager_.isPaired(device.id)));
+        CefPostTask(TID_UI, new CompleteJsonTask(callback_, cefWriteJson(reply), true));
+    }
+private:
+    deunic::TransferManager& manager_;
+    DeUnicSharingStatePtr state_;
+    std::string address_;
+    std::uint16_t port_;
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    IMPLEMENT_REFCOUNTING(AsyncProbeTask);
+};
+
+class DeliverEventsTask final : public CefTask {
+public:
+    explicit DeliverEventsTask(DeUnicSharingStatePtr state) : state_(std::move(state)) {}
+    void Execute() override {
+        std::vector<std::string> events;
+        CefRefPtr<CefBrowser> browser;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            browser = state_->browser;
+            if (!browser || state_->pendingEvents.empty()) return;
+            events = std::move(state_->pendingEvents);
+            state_->pendingEvents.clear();
+        }
+        CefRefPtr<CefFrame> frame = browser->GetMainFrame();
+        if (!frame) return;
+        for (const auto& json : events) {
+            frame->ExecuteJavaScript(
+                "window.__deunicNativeEvent(" + json + ");", "", 0);
+        }
+    }
+private:
+    DeUnicSharingStatePtr state_;
+    IMPLEMENT_REFCOUNTING(DeliverEventsTask);
+};
+
 } // namespace
+
+void DeUnicPushSharingEvent(const DeUnicSharingStatePtr& state, const std::string& eventJson) {
+    if (!state) return;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->pendingEvents.push_back(eventJson);
+    }
+    CefPostTask(TID_UI, new DeliverEventsTask(state));
+}
 
 class DeUnicCefApp::Client final : public CefClient,
                                    public CefLifeSpanHandler,
@@ -136,8 +287,13 @@ class DeUnicCefApp::Client final : public CefClient,
                                    public CefRequestHandler,
                                    public CefMessageRouterBrowserSide::Handler {
 public:
-    Client(deunic::DeUnicCore& core, std::string appUrl)
-        : core_(core), appUrl_(std::move(appUrl)) {
+    Client(deunic::DeUnicCore& core,
+           deunic::LanDiscovery* discovery,
+           deunic::TransferManager* manager,
+           DeUnicSharingStatePtr state,
+           std::string appUrl)
+        : core_(core), discovery_(discovery), manager_(manager),
+          state_(std::move(state)), appUrl_(std::move(appUrl)) {
         CefMessageRouterConfig config;
         router_ = CefMessageRouterBrowserSide::Create(config);
         router_->AddHandler(this, false);
@@ -147,7 +303,16 @@ public:
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
-    void OnAfterCreated(CefRefPtr<CefBrowser>) override { ++browserCount_; }
+    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+        ++browserCount_;
+        if (state_) {
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                state_->browser = browser;
+            }
+            CefPostTask(TID_UI, new DeliverEventsTask(state_));
+        }
+    }
     bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                         CefRefPtr<CefRequest> request, bool, bool) override {
         return request->GetURL().ToString() != appUrl_;
@@ -177,6 +342,11 @@ public:
     }
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         router_->OnBeforeClose(browser);
+        if (state_) {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->browser && state_->browser->IsSame(browser))
+                state_->browser = nullptr;
+        }
         if (--browserCount_ == 0)
             CefQuitMessageLoop();
     }
@@ -196,6 +366,17 @@ public:
         }
         CefRefPtr<CefDictionaryValue> requestObject = value->GetDictionary();
         const auto method = requestObject->GetString("method").ToString();
+
+        if (method.rfind("sharing_", 0) == 0 || method.rfind("pick_", 0) == 0 ||
+            method.rfind("respond_", 0) == 0) {
+            if (!manager_) {
+                callback->Failure(-4, "Local sharing service is unavailable");
+                return true;
+            }
+            handleSharingQuery(method, requestObject, callback);
+            return true;
+        }
+
         const auto email = requestObject->GetString("email").ToString();
         const auto password = requestObject->GetString("password").ToString();
         if ((method != "login" && method != "register") ||
@@ -208,8 +389,182 @@ public:
             new AsyncAuthTask(core_, method, email, password, callback));
         return true;
     }
+
 private:
+    void replyBool(CefRefPtr<CefMessageRouterBrowserSide::Callback> callback, bool ok) {
+        CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+        reply->SetBool("success", ok);
+        callback->Success(cefWriteJson(reply));
+    }
+
+    void handleSharingQuery(const std::string& method,
+                            CefRefPtr<CefDictionaryValue> requestObject,
+                            CefRefPtr<CefMessageRouterBrowserSide::Callback> callback) {
+        if (method == "sharing_start" || method == "sharing_stop") {
+            if (method == "sharing_stop") {
+                if (discovery_) discovery_->stop();
+                manager_->stop();
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            const auto& identity = manager_->identity();
+            reply->SetString("deviceId", identity.deviceId);
+            reply->SetString("deviceName", manager_->config().deviceName);
+            reply->SetString("platform", manager_->config().platform);
+            reply->SetString("fingerprint", identity.fingerprint);
+            reply->SetString("receiveDir", manager_->receiveDir().generic_string());
+            reply->SetBool("success", true);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "sharing_devices") {
+            std::map<std::string, deunic::SharingDevice> merged;
+            if (discovery_) {
+                for (const auto& device : discovery_->devices())
+                    merged[device.id] = device;
+            }
+            if (state_) {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                for (const auto& [id, device] : state_->manualPeers)
+                    merged[id] = device;
+            }
+            CefRefPtr<CefListValue> devices = CefListValue::Create();
+            size_t index = 0;
+            for (const auto& [id, device] : merged) {
+                devices->SetDictionary(index++, deviceToDictionary(device, manager_->isPaired(id)));
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetList("devices", devices);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "sharing_send") {
+            const auto paths = stringListField(requestObject, "paths");
+            const auto deviceIds = stringListField(requestObject, "deviceIds");
+            CefRefPtr<CefListValue> transferIds = CefListValue::Create();
+            size_t index = 0;
+            std::vector<std::filesystem::path> fsPaths;
+            for (const auto& pathText : paths) fsPaths.emplace_back(pathText);
+            for (const auto& deviceId : deviceIds) {
+                const std::string id = manager_->sendTo(deviceId, fsPaths);
+                if (!id.empty()) transferIds->SetString(index++, id);
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetList("transferIds", transferIds);
+            reply->SetBool("success", index > 0);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "sharing_cancel") {
+            replyBool(callback, manager_->cancelTransfer(
+                requestObject->GetString("transferId").ToString()));
+            return;
+        }
+        if (method == "sharing_retry") {
+            replyBool(callback, manager_->retryTransfer(
+                requestObject->GetString("transferId").ToString()));
+            return;
+        }
+        if (method == "sharing_transfers") {
+            CefRefPtr<CefListValue> transfers = CefListValue::Create();
+            size_t index = 0;
+            for (const auto& progress : manager_->transfers()) {
+                CefRefPtr<CefValue> parsed = CefParseJSON(
+                    deunic::transferProgressJson(progress), JSON_PARSER_RFC);
+                if (parsed && parsed->GetType() == VTYPE_DICTIONARY)
+                    transfers->SetDictionary(index++, parsed->GetDictionary());
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetList("transfers", transfers);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "sharing_incoming") {
+            CefRefPtr<CefListValue> offers = CefListValue::Create();
+            size_t index = 0;
+            for (const auto& offer : manager_->pendingIncoming()) {
+                CefRefPtr<CefValue> parsed = CefParseJSON(
+                    deunic::incomingOfferJson(offer), JSON_PARSER_RFC);
+                if (parsed && parsed->GetType() == VTYPE_DICTIONARY)
+                    offers->SetDictionary(index++, parsed->GetDictionary());
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetList("offers", offers);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "respond_incoming") {
+            manager_->respondIncoming(
+                requestObject->GetString("incomingId").ToString(),
+                requestObject->GetBool("accept"));
+            replyBool(callback, true);
+            return;
+        }
+        if (method == "sharing_pair") {
+            replyBool(callback, manager_->requestPairing(
+                requestObject->GetString("deviceId").ToString()));
+            return;
+        }
+        if (method == "respond_pairing") {
+            manager_->respondPairing(
+                requestObject->GetString("incomingId").ToString(),
+                requestObject->GetBool("accept"));
+            replyBool(callback, true);
+            return;
+        }
+        if (method == "sharing_unpair") {
+            replyBool(callback, manager_->unpair(
+                requestObject->GetString("deviceId").ToString()));
+            return;
+        }
+        if (method == "sharing_connect_manual") {
+            const std::string address = requestObject->GetString("address").ToString();
+            int port = requestObject->GetInt("port");
+            if (port <= 0 || port > 65535) port = 47778;
+            if (address.empty() || address.size() > 255) {
+                callback->Failure(-2, "Invalid address");
+                return;
+            }
+            CefPostTask(TID_IO, new AsyncProbeTask(*manager_, state_, address,
+                                                   static_cast<std::uint16_t>(port), callback));
+            return;
+        }
+        if (method == "sharing_set_receive_dir") {
+            const std::string path = requestObject->GetString("path").ToString();
+            std::string error;
+            const bool ok = manager_->setReceiveDir(path, error);
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetBool("success", ok);
+            reply->SetString("receiveDir", manager_->receiveDir().generic_string());
+            reply->SetString("error", error);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        if (method == "pick_files" || method == "pick_folder") {
+            const auto picked = method == "pick_files"
+                ? deunic::platform::pickFiles()
+                : deunic::platform::pickFolder();
+            CefRefPtr<CefListValue> paths = CefListValue::Create();
+            size_t index = 0;
+            for (const auto& item : picked) {
+                CefRefPtr<CefDictionaryValue> entry = CefDictionaryValue::Create();
+                entry->SetString("path", item.path.generic_string());
+                entry->SetString("name", item.name);
+                entry->SetDouble("size", static_cast<double>(item.size));
+                entry->SetString("kind", item.directory ? "folder" : "file");
+                paths->SetDictionary(index++, entry);
+            }
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetList("paths", paths);
+            callback->Success(cefWriteJson(reply));
+            return;
+        }
+        callback->Failure(-2, "Unknown sharing method");
+    }
+
     deunic::DeUnicCore& core_;
+    deunic::LanDiscovery* discovery_;
+    deunic::TransferManager* manager_;
+    DeUnicSharingStatePtr state_;
     const std::string appUrl_;
     CefRefPtr<CefMessageRouterBrowserSide> router_;
     size_t browserCount_ = 0;
@@ -266,6 +621,14 @@ void DeUnicCefApp::SetCore(deunic::DeUnicCore& core) {
     core_ = &core;
 }
 
+void DeUnicCefApp::SetSharing(deunic::LanDiscovery& discovery,
+                              deunic::TransferManager& manager,
+                              DeUnicSharingStatePtr state) {
+    discovery_ = &discovery;
+    manager_ = &manager;
+    state_ = std::move(state);
+}
+
 CefRefPtr<CefBrowserProcessHandler> DeUnicCefApp::GetBrowserProcessHandler() { return this; }
 CefRefPtr<CefRenderProcessHandler> DeUnicCefApp::GetRenderProcessHandler() { return this; }
 
@@ -290,7 +653,7 @@ void DeUnicCefApp::OnContextInitialized() {
     const std::string url = makeFileUrl(uiIndex_);
     if (!core_)
         throw std::logic_error("DeUnic core must be set before CEF initialization");
-    client_ = new Client(*core_, url);
+    client_ = new Client(*core_, discovery_, manager_, state_, url);
     auto browserView = CefBrowserView::CreateBrowserView(
         client_, url, settings, nullptr, nullptr, new BrowserViewDelegate());
     browserView->SetBackgroundColor(kAppBackgroundColor);
@@ -348,7 +711,40 @@ int RunDeUnicCef(CefMainArgs& args, const std::filesystem::path& dataDirectory) 
     deunic::DesktopUserRepository repository(absoluteDataDirectory / "users.sqlite3");
     deunic::DesktopPasswordHasher hasher;
     deunic::DeUnicCore core(repository, hasher);
+
+    auto state = std::make_shared<DeUnicSharingState>();
+    const std::string platformName =
+#if defined(_WIN32)
+        "Windows";
+#else
+        "Linux";
+#endif
+    const std::string displayName = deviceDisplayName();
+
+    deunic::TransferManager::Config sharingConfig;
+    sharingConfig.dataDir = absoluteDataDirectory;
+    sharingConfig.deviceName = displayName;
+    sharingConfig.platform = platformName;
+    sharingConfig.receiveDir = homeDirectory() / "Downloads" / "DeUnic";
+    std::filesystem::create_directories(sharingConfig.receiveDir);
+    sharingConfig.listenPort = 47778;
+
+    deunic::TransferManager manager(sharingConfig);
+    deunic::LanDiscovery discovery;
+    discovery.setOnDevicesChanged([state] {
+        DeUnicPushSharingEvent(state, "{\"kind\":\"devices_changed\"}");
+    });
+    discovery.start(manager.identity().deviceId, displayName, platformName, 47778,
+                    manager.identity().fingerprint);
+    manager.setDeviceResolver([&discovery](const std::string& deviceId) {
+        return discovery.findDevice(deviceId);
+    });
+    manager.start([state](const deunic::TransferEvent& event) {
+        DeUnicPushSharingEvent(state, deunic::transferEventJson(event));
+    });
+
     app->SetCore(core);
+    app->SetSharing(discovery, manager, state);
 
     CefSettings settings;
     settings.no_sandbox = true;
@@ -363,5 +759,7 @@ int RunDeUnicCef(CefMainArgs& args, const std::filesystem::path& dataDirectory) 
         throw std::runtime_error("CEF initialization failed");
     CefRunMessageLoop();
     CefShutdown();
+    discovery.stop();
+    manager.stop();
     return 0;
 }

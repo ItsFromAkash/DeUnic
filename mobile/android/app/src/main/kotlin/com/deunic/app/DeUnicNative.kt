@@ -11,4 +11,37 @@ object DeUnicNative {
         email: String,
         password: String
     ): String
+
+    external fun setEventBridge(bridge: Any?)
+
+    external fun startSharing(
+        dataDir: String,
+        receiveDir: String,
+        deviceName: String,
+        platform: String
+    ): String
+
+    external fun stopSharing()
+
+    external fun listDevices(): String
+
+    external fun probeManual(address: String, port: Int): String
+
+    external fun sendFiles(paths: Array<String>, deviceIds: Array<String>): String
+
+    external fun cancelTransfer(transferId: String): Boolean
+
+    external fun retryTransfer(transferId: String): Boolean
+
+    external fun listTransfers(): String
+
+    external fun listIncoming(): String
+
+    external fun respondIncoming(incomingId: String, accept: Boolean)
+
+    external fun requestPairing(deviceId: String): Boolean
+
+    external fun respondPairing(incomingId: String, accept: Boolean)
+
+    external fun unpair(deviceId: String): Boolean
 }

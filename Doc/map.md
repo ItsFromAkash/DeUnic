@@ -587,3 +587,73 @@ Definitive software/GPU fallback confirmation Chrome tracing/GPU-internals
    කරන්න.
 6. Linux GPU driver issue resolved/confirmed නොවන තෙක් hardware-dependent
    CEF/C++ changes source-side speculative optimization නොකරන්න.
+
+# 9. Local Network File Sharing foundation
+
+## 9.1 New shared files
+
+- `core/include/DeUnicSharing.h` — nearby device, transfer item/progress
+  සහ shared sharing API types define කරයි.
+- `core/src/DeUnicSharing.cpp` — UDP discovery, stale-device removal,
+  relative path validation, transfer manifest construction සහ SHA-256
+  implementation contain කරයි.
+- `core/tests/DeUnicSharingTest.cpp` — traversal rejection, manifest size
+  සහ known SHA-256 value පරීක්ෂා කරයි.
+
+## 9.2 Discovery workflow
+
+Desktop LAN discovery UDP port `47777` මත broadcast සහ
+`239.255.80.85` multicast device announcement ส่ง/send කරයි.
+Announcement `DEUNIC1|deviceId|name|platform|transferPort` format එකක්
+භාවිත කරයි. Stale devices තුලට 15 seconds timeout යොදන ලදි.
+CEF native bridge `sharing_start` සහ `sharing_devices` operations expose
+කරන අතර React 5 seconds interval එකක් හරහා nearby devices refresh කරයි.
+
+Android bridge එකට sharing operation hooks එකතු කර ඇත. Android discovery
+implementation සහ real transfer session තවම සම්පූර්ණ නොවූ නිසා Android
+`sharing_devices` response එක සත්‍ය ලෙස empty device array එකක් ලබා දේ.
+Android manifest permissions සඳහා internet, network state, Wi-Fi state,
+හා multicast state permissions ඇත.
+
+## 9.3 Security and transfer limits
+
+Manifest path වල absolute path, `..`, hidden null characters සහ
+4096-character limit අත්හදා බලන ලදි. Symlinks manifest එකට සලකන්නේ නැත.
+Folder manifests හි empty folders, nested folders සහ regular files represent
+විය හැකි අතර file SHA-256 streaming helper එක bounded 64 KB read buffer
+භාවිත කරයි.
+
+> **Known limitation:** මෙම checkpoint එකෙන් secure pairing, mutual TLS,
+> incoming transfer authorization, TCP streaming transfer සහ resumable
+> transfer sessions සම්පූර්ණ වී නැත. React transfer controls transfer protocol
+> ready වන තෙක් fabricated progress හෝ success display නොකරයි.
+> Incomplete feature එක production-ready ලෙස claim නොකළ යුතුයි.
+
+## 9.4 Native bridge
+
+React generic operation bridge එකට `requestNativeOperation(method, args)`
+එකතු කර ඇත. CEF සහ Android `sharing_start`, `sharing_devices` සහ
+`sharing_stop` validate කරන narrow commands ලෙස handle කරයි.
+Authentication method/email/password validation CEF හා Android bridges වල
+තවම දියුණුව පවතී.
+
+## 9.5 UI responsibilities
+
+`ui/src/App.tsx` login/register flow එකෙන් පසු:
+
+- Nearby Devices: real CEF discovery results සහ manual IP input
+- Send: file/folder selection, drag and drop, recipient selection
+- Receive: incoming transfer panel
+- Transfers: completed/active/failed transfer manager layout
+
+UI heavy frameworks නොමැති plain React/CSS pattern එකම පවත්වයි.
+
+## 9.6 Platform status
+
+- Linux: CEF build success. UDP discovery compile සහ bridge integration success.
+- Android: APK assemble, native/C++ build, install සහ launch success.
+  Runtime device discovery/transfer still not implemented.
+- Windows: source/CMake integration compile-ready, මෙම Linux environment
+  එකෙන් MSVC executable build/runtime validate කළ නොහැක.
+- iOS: implementation intentionally absent; shared C++ sharing types/path
+  helpers future native adapter එකට reusable වේ.

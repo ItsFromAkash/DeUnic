@@ -155,6 +155,23 @@ graphical windows.
   synchronization. The implementation and tests are a learning/demo baseline,
   not a security certification.
 
+## Local network sharing status
+
+The repository now includes the shared discovery and filesystem foundation:
+
+- UDP broadcast/multicast discovery for desktop devices
+- Device de-duplication and stale-device removal
+- Relative-path validation and traversal protection
+- Recursive folder/file manifest construction
+- Streaming SHA-256 helper with a 64 KB buffer
+- CEF and Android generic native bridge hooks
+- React Nearby Devices, Send, Receive, and Transfer Manager screens
+
+Secure pairing, TLS, TCP streaming transfers, incoming authorization, and
+resumable transfers are not complete. The UI intentionally does not claim or
+show fabricated transfer progress. See `Doc/map.md` section 9 for platform and
+security limitations.
+
 ## Repository layout
 
 ```text

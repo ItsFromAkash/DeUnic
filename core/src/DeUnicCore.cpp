@@ -44,25 +44,25 @@ AuthReply DeUnicCore::authenticate(
     const std::string normalized = normalizeEmail(email);
     if (method == "register") {
         if (!validEmail(normalized))
-            return {false, "කරුණාකර නිවැරදි Email ලිපිනයක් ලබා දෙන්න."};
+            return {false, "Please enter a valid email address."};
         if (password.size() < 8)
-            return {false, "මුරපදය අවම වශයෙන් අක්ෂර 8ක් විය යුතුය."};
+            return {false, "Password must be at least 8 characters."};
         if (password.size() > 1024)
-            return {false, "මුරපදය ඉතා දිග වැඩියි."};
+            return {false, "Password is too long."};
         if (!users_.createUser(normalized, hasher_.hash(password)))
-            return {false, "මෙම Email ලිපිනයෙන් ගිණුමක් දැනටමත් තිබේ."};
-        return {true, "ගිණුම සාර්ථකව සෑදුවා. දැන් පිවිසෙන්න."};
+            return {false, "An account with this email already exists."};
+        return {true, "Account created. You can now sign in."};
     }
 
     if (method == "login") {
         if (!validEmail(normalized) || password.empty() || password.size() > 1024)
-            return {false, "Email ලිපිනය හෝ මුරපදය වැරදියි."};
+            return {false, "Email or password is incorrect."};
         const auto stored = users_.findPasswordHash(normalized);
         if (!stored || !hasher_.verify(password, *stored))
-            return {false, "Email ලිපිනය හෝ මුරපදය වැරදියි."};
-        return {true, "ආයුබෝවන්! ඔබ සාර්ථකව පිවිසියා."};
+            return {false, "Email or password is incorrect."};
+        return {true, "Welcome! You are signed in."};
     }
-    return {false, "නොදන්නා ඉල්ලීමක් ලැබුණා. යෙදුම නැවත අරඹන්න."};
+    return {false, "Unknown request. Please restart the app."};
 }
 
 } // namespace deunic
