@@ -14,35 +14,6 @@
 
 namespace deunic {
 namespace {
-class Database {
-public:
-    explicit Database(const std::filesystem::path& path) {
-        if (!path.parent_path().empty())
-            std::filesystem::create_directories(path.parent_path());
-        if (sqlite3_open_v2(path.string().c_str(), &db_,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-                nullptr) != SQLITE_OK) {
-            std::string message = db_ ? sqlite3_errmsg(db_) : "SQLite open failed";
-            if (db_) sqlite3_close(db_);
-            db_ = nullptr;
-            throw std::runtime_error(message);
-        }
-#if !defined(_WIN32)
-        if (::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0) {
-            const std::string message = "Unable to secure the user database file";
-            sqlite3_close(db_);
-            db_ = nullptr;
-            throw std::runtime_error(message);
-        }
-#endif
-        sqlite3_busy_timeout(db_, 5000);
-    }
-    ~Database() { if (db_) sqlite3_close(db_); }
-    sqlite3* get() const { return db_; }
-private:
-    sqlite3* db_ = nullptr;
-};
-
 constexpr int kSaltSize = 16;
 constexpr int kDigestSize = 32;
 constexpr int kIterations = 210000;
@@ -60,40 +31,64 @@ std::vector<unsigned char> derive(std::string_view password,
 
 DesktopUserRepository::DesktopUserRepository(const std::filesystem::path& path)
     : databasePath_(path) {
-    Database db(databasePath_);
+    if (!databasePath_.parent_path().empty())
+        std::filesystem::create_directories(databasePath_.parent_path());
+    if (sqlite3_open_v2(databasePath_.string().c_str(), &database_,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            nullptr) != SQLITE_OK) {
+        std::string message = database_ ? sqlite3_errmsg(database_) : "SQLite open failed";
+        if (database_) {
+            sqlite3_close(database_);
+            database_ = nullptr;
+        }
+        throw std::runtime_error(message);
+    }
+#if !defined(_WIN32)
+    if (::chmod(databasePath_.c_str(), S_IRUSR | S_IWUSR) != 0)
+        throw std::runtime_error("Unable to secure the user database file");
+#endif
+    sqlite3_busy_timeout(database_, 5000);
     char* error = nullptr;
-    if (sqlite3_exec(db.get(),
+    if (sqlite3_exec(database_,
         "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE COLLATE NOCASE,password_salt BLOB NOT NULL,password_hash BLOB NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);",
         nullptr, nullptr, &error) != SQLITE_OK) {
-        std::string message = error ? error : sqlite3_errmsg(db.get());
+        std::string message = error ? error : sqlite3_errmsg(database_);
         sqlite3_free(error);
         throw std::runtime_error(message);
     }
 }
 
+DesktopUserRepository::~DesktopUserRepository() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (database_) {
+        sqlite3_close(database_);
+        database_ = nullptr;
+    }
+}
+
 bool DesktopUserRepository::createUser(std::string_view email, const PasswordHash& hash) {
-    Database db(databasePath_);
+    std::lock_guard<std::mutex> lock(mutex_);
     sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(db.get(),
+    if (sqlite3_prepare_v2(database_,
         "INSERT INTO users(email,password_salt,password_hash) VALUES(?1,?2,?3) ON CONFLICT(email) DO NOTHING;",
         -1, &statement, nullptr) != SQLITE_OK)
-        throw std::runtime_error(sqlite3_errmsg(db.get()));
+        throw std::runtime_error(sqlite3_errmsg(database_));
     sqlite3_bind_text(statement, 1, email.data(), static_cast<int>(email.size()), SQLITE_TRANSIENT);
     sqlite3_bind_blob(statement, 2, hash.salt.data(), static_cast<int>(hash.salt.size()), SQLITE_TRANSIENT);
     sqlite3_bind_blob(statement, 3, hash.digest.data(), static_cast<int>(hash.digest.size()), SQLITE_TRANSIENT);
     const int result = sqlite3_step(statement);
     sqlite3_finalize(statement);
-    if (result != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db.get()));
-    return sqlite3_changes(db.get()) != 0;
+    if (result != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(database_));
+    return sqlite3_changes(database_) != 0;
 }
 
 std::optional<PasswordHash> DesktopUserRepository::findPasswordHash(std::string_view email) const {
-    Database db(databasePath_);
+    std::lock_guard<std::mutex> lock(mutex_);
     sqlite3_stmt* statement = nullptr;
-    if (sqlite3_prepare_v2(db.get(),
+    if (sqlite3_prepare_v2(database_,
         "SELECT password_salt,password_hash FROM users WHERE email=?1;",
         -1, &statement, nullptr) != SQLITE_OK)
-        throw std::runtime_error(sqlite3_errmsg(db.get()));
+        throw std::runtime_error(sqlite3_errmsg(database_));
     sqlite3_bind_text(statement, 1, email.data(), static_cast<int>(email.size()), SQLITE_TRANSIENT);
     const int result = sqlite3_step(statement);
     if (result == SQLITE_DONE) {
@@ -102,7 +97,7 @@ std::optional<PasswordHash> DesktopUserRepository::findPasswordHash(std::string_
     }
     if (result != SQLITE_ROW) {
         sqlite3_finalize(statement);
-        throw std::runtime_error(sqlite3_errmsg(db.get()));
+        throw std::runtime_error(sqlite3_errmsg(database_));
     }
     const auto* salt = static_cast<const unsigned char*>(sqlite3_column_blob(statement, 0));
     const auto* digest = static_cast<const unsigned char*>(sqlite3_column_blob(statement, 1));

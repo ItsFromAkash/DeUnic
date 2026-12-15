@@ -64,6 +64,71 @@ bool isUtilityProcess(const CefMainArgs& args) {
 
 } // namespace
 
+namespace {
+
+class CompleteAuthTask final : public CefTask {
+public:
+    CompleteAuthTask(CefRefPtr<CefMessageRouterBrowserSide::Callback> callback,
+                     deunic::AuthReply result)
+        : callback_(std::move(callback)), result_(std::move(result)) {}
+    void Execute() override {
+        CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+        reply->SetBool("success", result_.success);
+        reply->SetString("message", result_.message);
+        CefRefPtr<CefValue> replyValue = CefValue::Create();
+        replyValue->SetDictionary(reply);
+        callback_->Success(CefWriteJSON(replyValue, JSON_WRITER_DEFAULT));
+    }
+private:
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    deunic::AuthReply result_;
+    IMPLEMENT_REFCOUNTING(CompleteAuthTask);
+};
+
+class FailedAuthTask final : public CefTask {
+public:
+    explicit FailedAuthTask(CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
+        : callback_(std::move(callback)) {}
+    void Execute() override {
+        callback_->Failure(-3, "Native authentication failed");
+    }
+private:
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    IMPLEMENT_REFCOUNTING(FailedAuthTask);
+};
+
+class AsyncAuthTask final : public CefTask {
+public:
+    AsyncAuthTask(deunic::DeUnicCore& core,
+                  std::string method,
+                  std::string email,
+                  std::string password,
+                  CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
+        : core_(core),
+          method_(std::move(method)),
+          email_(std::move(email)),
+          password_(std::move(password)),
+          callback_(std::move(callback)) {}
+    void Execute() override {
+        try {
+            const deunic::AuthReply result =
+                core_.authenticate(method_, email_, password_);
+            CefPostTask(TID_UI, new CompleteAuthTask(callback_, result));
+        } catch (const std::exception&) {
+            CefPostTask(TID_UI, new FailedAuthTask(callback_));
+        }
+    }
+private:
+    deunic::DeUnicCore& core_;
+    std::string method_;
+    std::string email_;
+    std::string password_;
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    IMPLEMENT_REFCOUNTING(AsyncAuthTask);
+};
+
+} // namespace
+
 class DeUnicCefApp::Client final : public CefClient,
                                    public CefLifeSpanHandler,
                                    public CefLoadHandler,
@@ -133,13 +198,14 @@ public:
         const auto method = requestObject->GetString("method").ToString();
         const auto email = requestObject->GetString("email").ToString();
         const auto password = requestObject->GetString("password").ToString();
-        const auto result = core_.authenticate(method, email, password);
-        CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
-        reply->SetBool("success", result.success);
-        reply->SetString("message", result.message);
-        CefRefPtr<CefValue> replyValue = CefValue::Create();
-        replyValue->SetDictionary(reply);
-        callback->Success(CefWriteJSON(replyValue, JSON_WRITER_DEFAULT));
+        if ((method != "login" && method != "register") ||
+            email.size() > 254 || password.size() > 1024) {
+            callback->Failure(-2, "Invalid authentication request");
+            return true;
+        }
+
+        CefPostTask(TID_IO,
+            new AsyncAuthTask(core_, method, email, password, callback));
         return true;
     }
 private:

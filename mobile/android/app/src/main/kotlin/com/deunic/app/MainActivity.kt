@@ -15,9 +15,12 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
+    private val nativeExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,24 +42,41 @@ class MainActivity : Activity() {
     private inner class NativeBridge {
         @JavascriptInterface
         fun postMessage(requestJson: String) {
-            var requestId: String? = null
-            try {
-                val request = JSONObject(requestJson)
-                requestId = request.getString("id")
-                val database = File(filesDir, "users.sqlite3")
-                val reply = DeUnicNative.authenticate(
-                    database.absolutePath,
-                    request.getString("method"),
-                    request.getString("email"),
-                    request.getString("password")
-                )
-                resolveRequest(requestId, reply)
-            } catch (error: JSONException) {
-                handleNativeRequestFailure(error, requestId)
-            } catch (error: RuntimeException) {
-                handleNativeRequestFailure(error, requestId)
+            nativeExecutor.execute {
+                var requestId: String? = null
+                try {
+                    val request = JSONObject(requestJson)
+                    requestId = request.getString("id")
+                    val method = request.getString("method")
+                    val email = request.getString("email")
+                    val password = request.getString("password")
+                    if ((method != "login" && method != "register") ||
+                        email.length > 254 ||
+                        password.length > 1024
+                    ) {
+                        resolveRequest(requestId, NATIVE_ERROR_REPLY)
+                        return@execute
+                    }
+                    val database = File(filesDir, "users.sqlite3")
+                    val reply = DeUnicNative.authenticate(
+                        database.absolutePath,
+                        method,
+                        email,
+                        password
+                    )
+                    resolveRequest(requestId, reply)
+                } catch (error: JSONException) {
+                    handleNativeRequestFailure(error, requestId)
+                } catch (error: RuntimeException) {
+                    handleNativeRequestFailure(error, requestId)
+                }
             }
         }
+    }
+
+    override fun onDestroy() {
+        nativeExecutor.shutdown()
+        super.onDestroy()
     }
 
     private fun handleNativeRequestFailure(error: Exception, requestId: String?) {

@@ -2,6 +2,7 @@
 
 #include "DeUnicCore.h"
 
+#include <mutex>
 #include <string>
 
 struct sqlite3;
@@ -23,6 +24,8 @@ public:
 
 private:
     std::string database_path_;
+    sqlite3* database_ = nullptr;
+    mutable std::mutex mutex_;
 };
 
 } // namespace deunic::android

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
   CheckCircle2,
@@ -28,9 +28,11 @@ export function App() {
   const [showPassword, setShowPassword] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [message, setMessage] = useState<Message | null>(null)
+  const submitInProgress = useRef(false)
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (submitInProgress.current) return
     setMessage(null)
 
     if (mode === 'register' && password !== confirmPassword) {
@@ -38,6 +40,7 @@ export function App() {
       return
     }
 
+    submitInProgress.current = true
     setIsSubmitting(true)
     try {
       const result = await requestAuthentication(mode, email, password)
@@ -57,6 +60,7 @@ export function App() {
             : 'Unable to connect to the service. Please try again.',
       })
     } finally {
+      submitInProgress.current = false
       setIsSubmitting(false)
     }
   }

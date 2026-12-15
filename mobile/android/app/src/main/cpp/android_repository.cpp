@@ -7,48 +7,41 @@
 #include <utility>
 
 namespace deunic::android {
-namespace {
-
-class Database {
-public:
-    explicit Database(const std::string& path) {
-        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
-        if (sqlite3_open_v2(path.c_str(), &handle_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-            const std::string message =
-                handle_ ? sqlite3_errmsg(handle_) : "Unable to open SQLite";
-            if (handle_) {
-                sqlite3_close(handle_);
-                handle_ = nullptr;
-            }
-            throw std::runtime_error(message);
-        }
-        sqlite3_busy_timeout(handle_, 5000);
-    }
-    ~Database() { if (handle_) sqlite3_close(handle_); }
-    sqlite3* get() const { return handle_; }
-private:
-    sqlite3* handle_=nullptr;
-};
-
-} // namespace
-
 AndroidUserRepository::AndroidUserRepository(std::string database_path)
     : database_path_(std::move(database_path)) {
-    Database database(database_path_);
+    std::filesystem::create_directories(std::filesystem::path(database_path_).parent_path());
+    if (sqlite3_open_v2(database_path_.c_str(), &database_,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            nullptr) != SQLITE_OK) {
+        const std::string message =
+            database_ ? sqlite3_errmsg(database_) : "Unable to open SQLite";
+        if (database_) {
+            sqlite3_close(database_);
+            database_ = nullptr;
+        }
+        throw std::runtime_error(message);
+    }
+    sqlite3_busy_timeout(database_, 5000);
     char* error=nullptr;
     const char* sql="CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY,email TEXT NOT NULL UNIQUE COLLATE NOCASE,password_salt BLOB NOT NULL,password_hash BLOB NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);";
-    if(sqlite3_exec(database.get(),sql,nullptr,nullptr,&error)!=SQLITE_OK){
+    if(sqlite3_exec(database_,sql,nullptr,nullptr,&error)!=SQLITE_OK){
         std::string message=error?error:"SQLite setup failed";
         sqlite3_free(error);
         throw std::runtime_error(message);
     }
 }
-AndroidUserRepository::~AndroidUserRepository()=default;
+AndroidUserRepository::~AndroidUserRepository() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (database_) {
+        sqlite3_close(database_);
+        database_ = nullptr;
+    }
+}
 
 bool AndroidUserRepository::createUser(std::string_view email,const PasswordHash& hash) {
-    Database database(database_path_);
+    std::lock_guard<std::mutex> lock(mutex_);
     sqlite3_stmt* statement=nullptr;
-    if(sqlite3_prepare_v2(database.get(),"INSERT INTO users(email,password_salt,password_hash) VALUES(?1,?2,?3) ON CONFLICT(email) DO NOTHING;",-1,&statement,nullptr)!=SQLITE_OK)
+    if(sqlite3_prepare_v2(database_,"INSERT INTO users(email,password_salt,password_hash) VALUES(?1,?2,?3) ON CONFLICT(email) DO NOTHING;",-1,&statement,nullptr)!=SQLITE_OK)
         throw std::runtime_error("Unable to prepare Android user insert");
     sqlite3_bind_text(statement,1,email.data(),static_cast<int>(email.size()),SQLITE_TRANSIENT);
     sqlite3_bind_blob(statement,2,hash.salt.data(),static_cast<int>(hash.salt.size()),SQLITE_TRANSIENT);
@@ -56,13 +49,13 @@ bool AndroidUserRepository::createUser(std::string_view email,const PasswordHash
     const int step=sqlite3_step(statement);
     sqlite3_finalize(statement);
     if(step!=SQLITE_DONE) throw std::runtime_error("Unable to save Android user");
-    return sqlite3_changes(database.get())!=0;
+    return sqlite3_changes(database_)!=0;
 }
 
 std::optional<PasswordHash> AndroidUserRepository::findPasswordHash(std::string_view email) const {
-    Database database(database_path_);
+    std::lock_guard<std::mutex> lock(mutex_);
     sqlite3_stmt* statement=nullptr;
-    if(sqlite3_prepare_v2(database.get(),"SELECT password_salt,password_hash FROM users WHERE email=?1;",-1,&statement,nullptr)!=SQLITE_OK)
+    if(sqlite3_prepare_v2(database_,"SELECT password_salt,password_hash FROM users WHERE email=?1;",-1,&statement,nullptr)!=SQLITE_OK)
         throw std::runtime_error("Unable to prepare Android user lookup");
     sqlite3_bind_text(statement,1,email.data(),static_cast<int>(email.size()),SQLITE_TRANSIENT);
     const int step=sqlite3_step(statement);
