@@ -26,7 +26,7 @@ does not use React Native.
 React UI (ui/)
       │ asynchronous JSON request/reply
       ├── Linux/Windows: CEF message router
-      └── Android: WebView JavaScript interface → Java → JNI
+      └── Android: WebView JavaScript interface → Kotlin → JNI
                               │
                     Shared C++ core (core/)
                     ├── UserRepository interface
@@ -49,7 +49,7 @@ the desktop and Android hosts.
 - **React, TypeScript, Vite, and Tailwind CSS** — the shared UI and its
   production bundle.
 - **CEF** — embeds the UI in Linux and Windows desktop applications.
-- **Android WebView, Java, and JNI** — embeds the UI and calls the shared C++
+- **Android WebView, Kotlin, and JNI** — embeds the UI and calls the shared C++
   core on Android.
 - **SQLite** — stores local account records.
 - **OpenSSL** — provides desktop password hashing and secure random bytes.
@@ -151,7 +151,7 @@ core/
 desktop/
   include/            Desktop CEF and storage headers
   src/                Linux/Windows CEF host and desktop adapters
-mobile/android/       Android WebView, Java/JNI bridge, and native adapters
+mobile/android/       Android WebView, Kotlin/JNI bridge, and native adapters
 ui/                   Shared React + TypeScript frontend
 scripts/              Build, deploy, and CEF download helpers
 third_party/cef/      Downloaded CEF SDK (not committed)
