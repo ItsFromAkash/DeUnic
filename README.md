@@ -76,9 +76,10 @@ The build helper downloads the standard Linux CEF distribution into the ignored
 `third_party/cef/` directory when it is not already present. The CEF download is
 large. To build and launch in one step, run `./scripts/build_linux.sh`.
 
-The launcher uses `/tmp` for CEF temporary files by default. To choose another
-writable directory, set `DEUNIC_CEF_TMPDIR`. If GPU rendering causes problems,
-try `DEUNIC_CEF_DISABLE_GPU=1 make linux`; software rendering may use more CPU.
+The Linux executable and launch helpers use `/tmp` for CEF temporary files by
+default. To choose another writable directory, set `DEUNIC_CEF_TMPDIR`. If GPU
+rendering causes problems, try `DEUNIC_CEF_DISABLE_GPU=1 make linux`; software
+rendering may use more CPU.
 
 ### Windows desktop
 

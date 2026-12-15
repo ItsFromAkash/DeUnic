@@ -330,3 +330,260 @@ bundle එකේ විශාල වෙනසක් නොමැති බැව
 - [third_party/cef/](/mnt/C8EAF610EAF5FB10/Projects/DeUnic/third_party/cef/)
   runtime sandbox/remote content policy සහ production signing tasks අනාගත
   release hardening items වේ.
+
+# 8. Runtime performance profiling audit
+
+මෙම කොටස source code වෙනස් නොකර CEF application එකක් live runtime ලෙස
+ධාවනය කර collected measurements පමණක් සටහන් කරයි.
+
+## 8.1 Test environment
+
+- OS: Linux `7.0.0-44-generic`
+- Architecture: `x86_64`
+- CPU: 4 logical CPUs
+- Runtime: CEF Chromium `156.0.8078.149`
+- Build: `build/linux/deunic`
+- UI: `build/linux/ui/index.html`
+- Date: 2026-12-15
+- Test target: Linux CEF desktop application
+- Android runtime, iOS WKWebView runtime, සහ Windows executable මේ environment
+  එකෙන් hardware/profile validate කළ නොහැකි විය.
+
+## 8.2 Profiling tools
+
+- `pidstat`: process CPU, RSS සහ context-switch measurements
+- `/proc/<pid>/status` සහ `ps`: process/thread/RSS measurements
+- CEF DevTools Protocol (`--remote-debugging-port=9222`)
+- `SystemInfo.getProcessInfo`: CEF browser/renderer/GPU/network process
+  classification
+- Browser `Runtime`, `PerformanceObserver`, `MutationObserver`,
+  `HeapProfiler.collectGarbage`, සහ `performance.memory`
+- CEF application log: startup/loading/GPU errors
+
+## 8.3 Application startup
+
+Controlled 18-second launch measurement එකේ startup process snapshots:
+
+| Time | Process | CPU snapshot | RSS |
+| --- | --- | ---: | ---: |
+| 1 second | CEF Browser | 54.2% | 203,164 KB |
+| 1 second | Renderer candidate | 20.6% | 129,844 KB |
+| 1 second | Network Utility | 12.6% | 103,360 KB |
+| 5 seconds | CEF Browser | 16.2% | 256,036 KB |
+| 14 seconds | CEF Browser | 7.1% | 256,108 KB |
+
+Browser RSS එක startup 1-second snapshot වලින් 203,164 KB සිට 256,108 KB
+(approx. 52.9 MB increase) දක්වා වර්ධනය විය. 5 සිට 14 seconds අතර
+browser RSS 256,036 KB සිට 256,108 KB අතර تقریب 72 KB පමණ stable විය.
+
+CEF loaded log එක HTTP status `200` ලෙස සාර්ථකයි:
+`CEF loaded file:///.../build/linux/ui/index.html (status 200)`.
+
+## 8.4 Actual CEF Login/Register navigation
+
+Actual CEF renderer DevTools Protocol හරහා 100 complete
+Login → Register → Login cycles execute කර තත්ත්වය මනින ලදි.
+
+- Total measured time: `3328.9 ms`
+- Average per complete cycle: `33.289 ms`
+- Frame count: `245`
+- Average frame gap: `16.639 ms`
+- Maximum frame gap: `16.800 ms`
+- Frame gaps >25 ms: `0`
+- Frame gaps >50 ms: `0`
+- Long tasks: `0`
+
+මුල් 100-cycle sample සමග concurrent process load නියත නොවූබව හේතුකොටගෙන
+දෙවන 100-cycle process-sampling sample එකේ elapsed time `6007.8 ms`
+(`60.078 ms` average) විය. මෙම වැඩි elapsed time එක CPU sampling overhead,
+system load සහ distinct navigation scheduling හරහා පැවති අතර frame results
+එකක් ලෙසන් නොවනු සඳහා separate CEF frame sample එක primary frame evidence
+ලෙස සලකයි.
+
+## 8.5 Repeated navigation memory
+
+Actual CEF renderer තුළ 500 complete Login/Register cycles execute කළේය.
+
+- JavaScript heap before: `10,000,000 bytes`
+- JavaScript heap after: `10,000,000 bytes`
+- Total JS heap after: `10,000,000 bytes`
+- After `HeapProfiler.collectGarbage`: `10,000,000 bytes`
+
+මෙම 500-cycle test එකේ DOM MutationObserver එක 1400 mutations count කළේ
+100-cycle test එකේය: average `7 DOM mutations` per complete
+Login → Register → Login cycle.
+
+Concurrent 100-cycle process sample එකේ RSS:
+
+| Process | Start RSS | End RSS | Measured change |
+| --- | ---: | ---: | ---: |
+| Browser | 251,060 KB | 251,060 KB | 0 KB |
+| GPU | 154,080 KB | 166,892 KB | +12,812 KB |
+| Renderer | 168,188 KB | 189,840 KB | +21,652 KB |
+
+Measured JS heap stable වුවද, short 100-cycle window එකක renderer RSS
+increase වීම allocation/Chromium cache effects හෝ leak early-life behavior
+දක්වා තිබිය හැක. 500-cycle heap measurement එක leak proof නොවේ; වැඩි
+durations සහ 1000+ cycles අවශ්‍ය වේ.
+
+## 8.6 CEF process CPU
+
+`SystemInfo.getProcessInfo` මගින් process classification confirmed විය:
+
+| Process | PID |
+| --- | ---: |
+| Browser | 83996 |
+| Renderer | 84118 |
+| GPU | 84054 |
+| Network Service | 84055 |
+| Storage Service | 84061 |
+
+10-second idle CPU-time sample:
+
+| Process | Delta CPU time |
+| --- | ---: |
+| Browser | 0.070 sec |
+| Renderer | 2.950 sec |
+| GPU | 5.110 sec |
+| Network Utility | 0 sec |
+| Storage Utility | 0 sec |
+
+4 logical CPU machine එකක් මත idle CPU-time deltas approximate percentages:
+
+- Renderer: approximately 29.5% of one CPU
+- GPU: approximately 51.1% of one CPU
+- Browser: approximately 0.7% of one CPU
+- Network/Storage: approximately 0%
+
+Concurrent 100 navigation cycle `pidstat` average:
+
+| Process | Average CPU |
+| --- | ---: |
+| Renderer | 88.42% |
+| GPU | 34.13% |
+| Browser | 2.20% |
+| Network Utility | 0% |
+
+Thus, this environment එකේ dominant observed runtime cost Renderer සහ GPU
+processes තුළ තිබුණි. Login/Register navigation CPU spike එක React state
+only නොව, CEF renderer compositing/GPU execution එකටද බලපානු ඇත.
+
+## 8.7 React rendering and component updates
+
+Actual CEF DOM MutationObserver evidence මගින් 100 cycles සඳහා
+1400 mutations ලැබුණි. මෙය React component render count ලෙස සෘජුව දත නොහැක;
+MutationObserver DOM nodes/attribute changes පමණක් ගණන් කරයි.
+
+Source code පරීක්ෂාව මත Login/Register navigation එක React state update
+එක්ක එකම `App` component render flow එකක් භාවිත කරන අතර Browser/Core
+recreation නැත. Measured frame gaps stable වීමෙන් මෙම navigation sample එකේ
+React long task/blocking issue පැහැදිලි නොවීය.
+
+React Profiler component render count සහ commit timings මෙම environment එකේ
+React DevTools hook enable නොවූ නිසා confirmed render-frequency evidence
+තවම ප්‍රමාණවත් නොවේ.
+
+## 8.8 Native C++ thread activity
+
+- Browser startup snapshot එකේ Browser process `38` threads තිබුණි.
+- Controlled startup snapshot එකේ Browser process startup CPU `54.2%` දක්වා
+  ඉහළ ගිය අතර 14 seconds idle snapshot `7.1%` විය.
+- CEF Browser thread profile එක 5-second/10-second multi-thread sample වශයෙන්
+  සම්පූර්ණ `perf` call-stack capture කර නැත.
+- Native C++ auth tasks TID_IO/SQLite/PBKDF2 thread activity direct profiler
+  evidence ලෙස තවම ගොඩනඟා නැත.
+
+Busy loop, thread leak, හෝ native deadlock සනාථ නොකෙරේ. Native work
+main React/UI thread එකෙන් offload වී ඇති බව source confirmation ඇති අතර
+runtime native thread CPU trace අවශ්‍ය වේ.
+
+## 8.9 JavaScript-to-native bridge
+
+Actual CEF 100 Login/Register UI cycles සඳහා native authentication submit
+නැති නිසා:
+
+- Native bridge call count: `0`
+- CEF Browser/Render IPC authentication traffic: `0`
+
+මෙම navigation loop එක React/CEF DOM/renderer-only workload එකක් වන අතර
+bridge spike එක navigation root cause ලෙස තොරතුරු සපයන්නේ නැත.
+
+## 8.10 SQLite and authentication execution
+
+Actual CEF login/register submit measurement:
+
+| Operation | UI round-trip elapsed |
+| --- | ---: |
+| Registration | 270.6 ms |
+| Login | 218.4 ms |
+
+Registration response:
+`ගිණුම සාර්ථකව සෑදුවා. දැන් පිවිසෙන්න.`
+
+Login response:
+`ආයුබෝවන්! ඔබ සාර්ථකව පිවිසියා.`
+
+මේ measurements UI submit-to-feedback total elapsed time වෙයි. SQLite
+prepare/step, PBKDF2 derivation, IPC callback සහ rendering breakdowns
+වෙනම profile කර නොමැති නිසා exact SQLite or PBKDF2 latency claim කළ නොහැක.
+
+## 8.11 Rendering and GPU evidence
+
+CEF log එකේ measured GPU issue:
+`libva error: iHD_drv_video.so init failed`
+
+දෙවන measurement එකේ CEF log:
+`ContextResult::kTransientFailure: Failed to send GpuControl.CreateCommandBuffer.`
+
+මේවා Intel VA-API/GPU command-buffer failure indicators වේ. 4-core
+environment එකේ 500 navigation cycles වලින් පසු GPU process idle CPU-time
+5.11 sec/10 sec සහ renderer 2.95 sec/10 sec ලෙස remained active විය.
+
+Frame sample එකේ >25 ms frame gap නොමැති වුවත් GPU context failure හේතුවෙන්
+software/compositing fallback possibility එකක් තහවුරු කළ යුතුය.
+Definitive software/GPU fallback confirmation Chrome tracing/GPU-internals
+වෙතින් තවම අවශ්‍ය වේ.
+
+## 8.12 Identified bottlenecks
+
+### Confirmed
+
+1. CEF navigation workload එකේ GPU process CPU `34.13% average` සහ
+   Renderer `88.42% average`.
+2. GPU context transient failure සහ `iHD_drv_video.so` init failure
+   telemetry recorded.
+3. Repeated navigation process RSS increase: renderer `+21.652 MB`,
+   GPU `+12.812 MB`, browser 0 change during 100-cycle sample.
+4. JavaScript heap stable 10 MB across 500 cycles, එම 500-cycle evidence
+   මගින් large heap growth leak සනාථ නොවේ.
+5. Native authentication UI round-trip measured at `270.6 ms` registration
+   සහ `218.4 ms` login.
+6. Login/Register navigation native bridge calls zero confirmed.
+
+### Estimated / further investigation required
+
+1. Renderer/GPU sustained idle CPU හේතුව exact compositor/animation/paint
+   loop tracing නැතිව නිර්ණය කළ නොහැක.
+2. 21.652 MB renderer RSS increase allocator cache හෝ actual leak කියා
+   definitive ලෙස තීරණය කළ නොහැක.
+3. Native PBKDF2/SQLite exact breakdown unavailable.
+4. React component commit render count unavailable.
+5. Android, iOS, Windows runtime metrics unavailable.
+
+## 8.13 Recommended optimization priorities
+
+1. CEF GPU fallback/compositing: Chromium `chrome://gpu` equivalent trace,
+   software/compositing disabled vs enabled comparison සහ transient context
+   failure root cause analyze කරන්න.
+2. 1000+ navigation cycles and 30-minute idle process RSS/CPU soak testing
+   කරන්න. Renderer/GPU RSS trend leak confirmation සඳහා 3 independent runs
+   අවශ්‍යයි.
+3. React Profiler හෝ temporary read-only DevTools instrumentation එකෙන්
+   commit counts, render durations සහ component update frequency measure කරන්න.
+4. Native auth tracing: SQLite prepare/step, PBKDF2, IPC callback සහ response
+   serialization breakdown timers එක් කරන්න.
+5. CEF renderer process tracing (`Tracing.start`) capture කර
+   login/register transition paints, compositing සහ animation frames identify
+   කරන්න.
+6. Linux GPU driver issue resolved/confirmed නොවන තෙක් hardware-dependent
+   CEF/C++ changes source-side speculative optimization නොකරන්න.
