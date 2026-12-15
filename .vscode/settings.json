@@ -1,8 +1,0 @@
-{
-  "css.lint.unknownAtRules": "ignore",
-  "cmake.configureOnOpen": true,
-  "clangd.arguments": [
-    "--query-driver=/usr/bin/c++"
-  ],
-  "C_Cpp.default.compileCommands": "${workspaceFolder}/build/linux-debug/compile_commands.json"
-}
