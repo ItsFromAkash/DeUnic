@@ -144,12 +144,17 @@ make test-core
 ## Repository layout
 
 ```text
-core/                 Shared C++ authentication rules and core tests
-desktop/src/          Linux/Windows CEF host and desktop adapters
+core/
+  include/            Public shared C++ core API
+  src/                Shared authentication rules
+  tests/              Core tests
+desktop/
+  include/            Desktop CEF and storage headers
+  src/                Linux/Windows CEF host and desktop adapters
 mobile/android/       Android WebView, Java/JNI bridge, and native adapters
 ui/                   Shared React + TypeScript frontend
 scripts/              Build, deploy, and CEF download helpers
-third_party/cef/       Downloaded CEF SDK (not committed)
+third_party/cef/      Downloaded CEF SDK (not committed)
 build/                Generated native build output (not committed)
 ```
 
