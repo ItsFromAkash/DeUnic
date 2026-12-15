@@ -1,0 +1,61 @@
+name: Linux CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libasound2-dev \
+            libatk-bridge2.0-dev \
+            libatk1.0-dev \
+            libatspi2.0-dev \
+            libcups2-dev \
+            libdrm-dev \
+            libgbm-dev \
+            libgtk-3-dev \
+            libnss3-dev \
+            libpango1.0-dev \
+            libx11-xcb-dev \
+            libxcb-dri3-dev \
+            libxcb-shm0-dev \
+            libxcb-xkb-dev \
+            libxcomposite-dev \
+            libxdamage-dev \
+            libxext-dev \
+            libxfixes-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libxrender-dev \
+            libxss-dev \
+            libxtst-dev \
+            libsqlite3-dev \
+            libssl-dev
+
+      - name: Build Linux desktop application
+        run: make build-linux
+
+      - name: Run shared C++ core tests
+        run: make test-core
+
+      - name: Lint UI
+        run: npm --prefix ui run lint

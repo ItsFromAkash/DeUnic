@@ -14,7 +14,7 @@ to platform-specific storage and password-hashing adapters.
 | --- | --- | --- |
 | Linux desktop | CEF (Chromium Embedded Framework) | Build and run scripts provided |
 | Windows desktop | CEF | Build and run script provided |
-| Android | Android WebView and JNI | Build, install, and launch script provided |
+| Android | Kotlin, Android WebView, and JNI | Build, install, and launch script provided |
 | macOS / iOS | — | No native host is currently included |
 
 The React UI is a web application embedded in these native hosts; this project
@@ -112,6 +112,11 @@ serial or `ip:port` to use another target:
 ANDROID_DEVICE=your-device-serial ./scripts/build_android.sh
 ```
 
+The Android host is implemented in Kotlin and embeds the shared React UI in a
+WebView. Its Kotlin-to-native bridge calls the shared C++ authentication core
+through JNI; Android-specific storage and password hashing are implemented in
+C++.
+
 The debug application ID is `com.deunic.app.debug`; the release application
 ID is `com.deunic.app`.
 
@@ -123,6 +128,13 @@ require CEF or Android:
 ```bash
 make test-core
 ```
+
+### GitHub Actions
+
+The Linux CI workflow runs on every push and pull request. It builds the Linux
+desktop application, runs the shared C++ core tests, and lints the UI. To see
+the result, open the repository on GitHub and select the **Actions** tab. The
+workflow builds the app but does not launch its graphical window.
 
 ## Data and security notes
 
