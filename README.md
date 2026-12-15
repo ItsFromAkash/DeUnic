@@ -1,87 +1,163 @@
 # DeUnic
 
-DeUnic shares one C++ authentication core and one React UI between native hosts:
+DeUnic is a cross-platform authentication demo built around one shared C++ core
+and one React user interface. Native desktop and Android shells connect the UI
+to platform-specific storage and password-hashing adapters.
 
-- **Linux and Windows desktop:** CEF.
-- **Android:** the Android OS WebView and JNI.
-- **Core:** `core/include/DeUnicCore.h` and `core/src/DeUnicCore.cpp`.
-- **React:** `ui/`, including the shared bridge in `ui/src/bridge.ts`.
+> **Project scope:** DeUnic stores accounts locally on the device. It is not a
+> production identity provider, does not synchronize accounts between devices,
+> and does not include a server or account recovery flow.
 
-Platform-specific storage and password-hashing adapters implement the interfaces
-used by the shared core. The full architecture and request/response paths are
-documented in Sinhala in [map.md](map.md).
+## Supported platforms
 
-## Common commands
+| Platform | Native host | Status |
+| --- | --- | --- |
+| Linux desktop | CEF (Chromium Embedded Framework) | Build and run scripts provided |
+| Windows desktop | CEF | Build and run script provided |
+| Android | Android WebView and JNI | Build, install, and launch script provided |
+| macOS / iOS | — | No native host is currently included |
 
-Run these commands from the project root:
+The React UI is a web application embedded in these native hosts; this project
+does not use React Native.
 
-| Command | What it does |
-| --- | --- |
-| `make build-linux` | Build the React UI and Linux CEF desktop executable without launching it. |
-| `make linux` | Run the already-built Linux desktop app. |
-| `make build-android` | Build the Android debug APK, install it on the selected phone, and launch it. |
-| `make test-core` | Build and run the shared C++ core tests. |
+## Architecture
 
-`make build` aliases `make build-linux`; `make android` aliases
-`make build-android`. Android uses `192.168.43.1:5555` by default; set
-`ANDROID_DEVICE` to select another ADB device.
+```text
+React UI (ui/)
+      │ asynchronous JSON request/reply
+      ├── Linux/Windows: CEF message router
+      └── Android: WebView JavaScript interface → Java → JNI
+                              │
+                    Shared C++ core (core/)
+                    ├── UserRepository interface
+                    └── PasswordHasher interface
+                              │
+          ┌───────────────────┴────────────────────┐
+          │                                        │
+   Desktop adapters                         Android adapters
+   SQLite + OpenSSL                         SQLite + native C++
+```
 
-## Linux desktop (CEF)
+The core owns shared registration and login rules. Platform adapters provide
+the storage and hashing implementations, so those rules are not duplicated in
+the desktop and Android hosts.
 
-Install CMake, a C++20 compiler, Node.js/npm, SQLite development headers,
-OpenSSL development headers, and Python 3.12. The build helper obtains the
-matching standard CEF distribution (about 0.5 GB) from Spotify's CEF CDN into
-the ignored `third_party/cef/` directory, builds the React bundle and desktop
-app, then runs it:
+## Technology overview
 
-The equivalent build-only script is `./scripts/build_linux.sh --build-only`.
-Running `./scripts/build_linux.sh` directly builds and then starts the app.
+- **C++20 and CMake** — shared authentication logic, native platform
+  integrations, and native builds.
+- **React, TypeScript, Vite, and Tailwind CSS** — the shared UI and its
+  production bundle.
+- **CEF** — embeds the UI in Linux and Windows desktop applications.
+- **Android WebView, Java, and JNI** — embeds the UI and calls the shared C++
+  core on Android.
+- **SQLite** — stores local account records.
+- **OpenSSL** — provides desktop password hashing and secure random bytes.
+  Android includes a C++ password-hashing implementation.
 
-The `make linux` launcher defaults CEF's temporary sockets/files to `/tmp`. Set
-`DEUNIC_CEF_TMPDIR` to another writable temporary directory if needed.
-Linux disables VA-API video decode/encode but keeps GPU compositing enabled for
-responsive resizing. If the graphics driver still prevents rendering, try
-`DEUNIC_CEF_DISABLE_GPU=1 make linux` for a software-rendering fallback; this
-can increase CPU usage during resize and is not enabled by default.
-On Linux, CEF utility subprocesses skip the app callback object; the shared core
-and SQLite repository are initialized only in the browser process on every
-desktop platform. The UI also reserves a stable scrollbar gutter and uses a
-matching native view background to reduce visible layout shifts and blank
-flashes while resizing.
+## Getting started
 
-## Windows desktop (CEF)
+Commands below assume you are in the repository root.
 
-Use Visual Studio 2022 with the C++ workload, CMake, Node.js/npm, Python, and
-vcpkg. Set `VCPKG_ROOT` to the vcpkg checkout; the root manifest installs SQLite
-and OpenSSL. Run from a Developer PowerShell or Command Prompt:
+### Linux desktop
+
+Install a C++20 compiler, CMake 3.24 or newer, Node.js/npm, Python 3, SQLite
+development headers, and OpenSSL development headers.
+
+```bash
+# Build the React UI and Linux CEF application without launching it
+make build-linux
+
+# Launch the application after it has been built
+make linux
+```
+
+The build helper downloads the standard Linux CEF distribution into the ignored
+`third_party/cef/` directory when it is not already present. The CEF download is
+large. To build and launch in one step, run `./scripts/build_linux.sh`.
+
+The launcher uses `/tmp` for CEF temporary files by default. To choose another
+writable directory, set `DEUNIC_CEF_TMPDIR`. If GPU rendering causes problems,
+try `DEUNIC_CEF_DISABLE_GPU=1 make linux`; software rendering may use more CPU.
+
+### Windows desktop
+
+Install Visual Studio 2022 with the C++ workload, CMake, Node.js/npm, Python,
+and vcpkg. Set `VCPKG_ROOT` to your vcpkg checkout, then run this from a
+Developer PowerShell or Command Prompt:
 
 ```bat
 scripts\build_windows.bat
 ```
 
-The script downloads the Windows CEF distribution when needed, builds the UI and
-app, stages the CEF runtime resources and UI beside the executable, and launches
-the app.
+The vcpkg manifest installs SQLite and OpenSSL. The script downloads the
+Windows CEF distribution if needed, builds the UI and application, stages the
+runtime files, and launches the app.
 
-## Android WebView
+### Android
 
-Install Android Studio/SDK platform 36, NDK 26.1.10909125, CMake 3.22.1, JDK 21,
-Node.js/npm, and ADB. The default deploy target is the connected device
-`192.168.43.1:5555`; override it with `ANDROID_DEVICE` when needed:
+Install Android Studio and the Android SDK, Android SDK Platform 36, NDK
+26.1.10909125, CMake 3.22.1, JDK 21, Node.js/npm, and ADB. Connect a device
+with USB debugging enabled or configure an ADB-over-network target.
 
 ```bash
 ./scripts/build_android.sh
 ```
 
-The Gradle app task builds the React bundle into generated build assets, compiles
-the shared core plus JNI with the NDK, installs the isolated
-`com.deunic.app.debug` APK, and launches it. The release package ID remains
-`com.deunic.app`.
+The script builds the React assets and debug APK, installs it, and launches it.
+It defaults to `IP:Port`; set `ANDROID_DEVICE` to your device's ADB
+serial or `ip:port` to use another target:
 
-## Core checks
+```bash
+ANDROID_DEVICE=your-device-serial ./scripts/build_android.sh
+```
 
-The dependency-free core tests can be run on Linux with:
+The debug application ID is `com.deunic.app.debug`; the release application
+ID is `com.deunic.app`.
+
+### Shared C++ core tests
+
+The core tests use test doubles for storage and password hashing and do not
+require CEF or Android:
 
 ```bash
 make test-core
 ```
+
+## Data and security notes
+
+- Account records are stored in a local SQLite database. Desktop uses the
+  operating system's user-data directory; Android uses app-private storage.
+- Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes, not as plaintext.
+  **Hashing is not encryption:** the database itself is not encrypted by this
+  mechanism.
+- Desktop uses OpenSSL for password hashing. Android has a project-local
+  implementation of SHA-256, HMAC, and PBKDF2; hand-maintained cryptographic
+  code should receive careful independent review before any production use.
+- The desktop CEF configuration currently disables Chromium's sandbox. Do not
+  treat this demo as production-ready or load remote/untrusted web content in
+  the CEF window.
+- This project has no remote authentication service, account recovery, or
+  synchronization. The implementation and tests are a learning/demo baseline,
+  not a security certification.
+
+## Repository layout
+
+```text
+core/                 Shared C++ authentication rules and core tests
+desktop/src/          Linux/Windows CEF host and desktop adapters
+mobile/android/       Android WebView, Java/JNI bridge, and native adapters
+ui/                   Shared React + TypeScript frontend
+scripts/              Build, deploy, and CEF download helpers
+third_party/cef/       Downloaded CEF SDK (not committed)
+build/                Generated native build output (not committed)
+```
+
+## Documentation
+
+- [Architecture and request-flow map](map.md) — detailed project map (currently
+  written in Sinhala).
+- [Master study prompt](MASTER_STUDY_PROMPT.md) — a staged guide for learning
+  the technologies and reading the source.
+- [License](LICENSE) — PolyForm Noncommercial License 1.0.0. Review its terms
+  before using, distributing, or contributing to the project.

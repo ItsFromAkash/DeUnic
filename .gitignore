@@ -1,4 +1,5 @@
-build/
+# Build output
+/build/
 cmake-build-*/
 *.o
 *.a
@@ -6,21 +7,49 @@ cmake-build-*/
 *.dll
 *.dylib
 *.exe
-ui/node_modules/
-ui/dist/
-third_party/cef/
-mobile/android/.gradle/
-mobile/android/app/build/
-mobile/android/app/.cxx/
+*.class
+*.apk
+*.aab
+
+# Downloaded third-party SDKs and generated frontend output
+/third_party/cef/
+/ui/node_modules/
+/ui/dist/
+
+# Android/Gradle local and generated files
+/.gradle/
+/mobile/android/.gradle/
+/mobile/android/local.properties
+/mobile/android/app/build/
+/mobile/android/app/.cxx/
+
+# Local environment, credentials, and signing material
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+google-services.json
+
+# Local databases and SQLite sidecars
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.db-shm
+*.db-wal
+
+# IDE and operating-system files
 .vscode/*
 !.vscode/settings.json
 .idea/
 .DS_Store
 Thumbs.db
-*.sqlite3
-*.sqlite3-shm
-*.sqlite3-wal
+
 MASTER_STUDY_PROMPT.md
 map.md
-.clangdbuild/
-build/
