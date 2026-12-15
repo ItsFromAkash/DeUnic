@@ -28,6 +28,10 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
     endif()
 
     list(APPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
+    if(DEUNIC_BUILD_WINDOWS)
+        set(CEF_RUNTIME_LIBRARY_FLAG "/MD" CACHE STRING
+            "MSVC runtime library used by the CEF wrapper" FORCE)
+    endif()
     find_package(CEF REQUIRED)
 
     find_package(SQLite3 REQUIRED)
