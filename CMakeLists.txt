@@ -62,7 +62,7 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
     endif()
 
     target_include_directories(deunic PRIVATE
-        desktop/src
+        desktop/include
         "${CEF_INCLUDE_PATH}"
         "${CEF_INCLUDE_PATH}/include"
         "${CEF_INCLUDE_PATH}/include/wrapper"
