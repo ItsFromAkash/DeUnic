@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowRight,
   ArrowUpFromLine,
@@ -26,7 +27,7 @@ import {
   Settings,
   ShieldCheck,
   Smartphone,
-  Sparkles,
+  Trash2,
   Unlock,
   Upload,
   User,
@@ -36,7 +37,9 @@ import {
 } from 'lucide-react'
 import {
   cancelNativeTransfer,
-  connectManualAddress,
+  clearFinishedNativeTransfers,
+  deleteGalleryFiles,
+  dismissNativeTransfer,
   galleryPreviewUrl,
   listDevices,
   listGalleryFiles,
@@ -67,6 +70,7 @@ import {
   type SharingStartInfo,
   type TransferProgressInfo,
 } from '@/bridge'
+import logoGlyph from './assets/logo-glyph.svg'
 import './App.css'
 
 type Message = {
@@ -251,7 +255,7 @@ function AccountDialog({
           <>
             <section className="form-panel">
           <div className="mobile-brand">
-            <span className="brand-mark"><Sparkles size={18} /></span><span>DeUnic</span>
+            <span className="brand-mark"><img className="brand-logo" src={logoGlyph} alt="" /></span><span>DeUnic</span>
           </div>
           <div className="form-heading">
             <span className="form-icon"><LockKeyhole size={22} /></span>
@@ -324,7 +328,7 @@ const DeviceCard = memo(
   }) {
     return (
       <div className={selected ? 'device-card selected' : focused ? 'device-card focused' : 'device-card'}>
-        <button className="device-select" onClick={() => onSelect(device)} type="button">
+        <button aria-pressed={selected} className="device-select" onClick={() => onSelect(device)} type="button">
           <span className="device-icon">{deviceIcon(device.platform)}</span>
           <span className="device-copy">
             <strong>{device.name}</strong>
@@ -356,10 +360,12 @@ const DeviceCard = memo(
 
 const TransferCard = memo(function TransferCard({
   onCancel,
+  onDismiss,
   onRetry,
   transfer,
 }: {
   onCancel: (transferId: string) => void
+  onDismiss: (transferId: string) => void
   onRetry: (transferId: string) => void
   transfer: TransferProgressInfo
 }) {
@@ -367,23 +373,62 @@ const TransferCard = memo(function TransferCard({
     ? Math.min(100, Math.round((transfer.transferredBytes / transfer.totalBytes) * 100))
     : transfer.status === 'completed' ? 100 : 0
   const active = ['pending', 'waiting_approval', 'preparing', 'transferring'].includes(transfer.status)
-  const retryable = transfer.outgoing && (transfer.status === 'failed' || transfer.status === 'cancelled')
+  const terminal = ['completed', 'failed', 'cancelled'].includes(transfer.status)
+  const failed = transfer.status === 'failed' || transfer.status === 'cancelled'
+  // Only the sender can re-send; a receiver whose incoming transfer failed
+  // can only dismiss it and ask the sender to send again.
+  const retryable = transfer.outgoing && failed
+  const stateClass = transfer.status === 'completed'
+    ? 'transfer-card transfer-completed'
+    : transfer.status === 'failed'
+      ? 'transfer-card transfer-failed'
+      : transfer.status === 'cancelled'
+        ? 'transfer-card transfer-cancelled'
+        : 'transfer-card'
+  const statusIcon = transfer.status === 'completed'
+    ? <CheckCircle2 size={18} />
+    : transfer.status === 'failed'
+      ? <AlertTriangle size={18} />
+      : transfer.status === 'cancelled'
+        ? <Ban size={18} />
+        : transfer.outgoing ? <ArrowUpFromLine size={18} /> : <ArrowDownToLine size={18} />
   return (
-    <article className="transfer-card">
+    <article className={stateClass}>
       <div className="transfer-meta">
-        <span className="item-icon">{transfer.outgoing ? <ArrowUpFromLine size={18} /> : <ArrowDownToLine size={18} />}</span>
+        <span className="item-icon transfer-status-icon">{statusIcon}</span>
         <div>
           <strong>{transfer.currentItem || transfer.peerName}</strong>
           <small>{transfer.outgoing ? 'Sending to' : 'Receiving from'} {transfer.peerName} · {formatBytes(transfer.transferredBytes)} / {formatBytes(transfer.totalBytes)}</small>
         </div>
+        {terminal && (
+          <button
+            aria-label={`Dismiss ${transfer.currentItem || transfer.peerName}`}
+            className="transfer-dismiss"
+            onClick={() => onDismiss(transfer.transferId)}
+            type="button"
+          >
+            <X size={15} />
+          </button>
+        )}
       </div>
-      <div className="progress-track"><span style={{ transform: `scaleX(${percent / 100})` }} /></div>
-      <div className="progress-meta">
-        <span>{STATUS_LABELS[transfer.status] ?? transfer.status}{transfer.currentItem && active ? ` · ${transfer.currentItem}` : ''}</span>
-        <span>{percent}%{transfer.bytesPerSecond > 0 && active ? ` · ${formatBytes(transfer.bytesPerSecond)}/s` : ''}{active && transfer.etaSeconds >= 0 ? ` · ${formatEta(transfer.etaSeconds)}` : ''}</span>
-      </div>
-      {transfer.error && (transfer.status === 'failed' || transfer.status === 'cancelled') && (
-        <p className="transfer-error" role="status">{transfer.error}</p>
+      {active ? (
+        <>
+          <div className="progress-track"><span style={{ transform: `scaleX(${percent / 100})` }} /></div>
+          <div className="progress-meta">
+            <span>{STATUS_LABELS[transfer.status] ?? transfer.status}{transfer.currentItem ? ` · ${transfer.currentItem}` : ''}</span>
+            <span>{percent}%{transfer.bytesPerSecond > 0 ? ` · ${formatBytes(transfer.bytesPerSecond)}/s` : ''}{transfer.etaSeconds >= 0 ? ` · ${formatEta(transfer.etaSeconds)}` : ''}</span>
+          </div>
+        </>
+      ) : (
+        <div className="progress-meta">
+          <span className="status-pill">{STATUS_LABELS[transfer.status] ?? transfer.status}</span>
+          <span>{transfer.status === 'completed' ? 'All files transferred' : `${formatBytes(transfer.transferredBytes)} / ${formatBytes(transfer.totalBytes)}`}</span>
+        </div>
+      )}
+      {failed && (
+        <p className="transfer-error" role="status">
+          {transfer.error || (transfer.status === 'failed' ? 'Transfer failed.' : 'Transfer cancelled.')}
+        </p>
       )}
       {(active || retryable) && (
         <div className="transfer-actions">
@@ -416,13 +461,57 @@ const GALLERY_CATEGORIES: { id: GalleryCategory | 'all'; label: string }[] = [
   { id: 'other', label: 'Other' },
 ]
 
+const GalleryCard = memo(function GalleryCard({
+  file,
+  selected,
+  onOpen,
+  onToggle,
+}: {
+  file: GalleryFileInfo
+  selected: boolean
+  onOpen: (file: GalleryFileInfo) => void
+  onToggle: (path: string) => void
+}) {
+  return (
+    <article className={selected ? 'gallery-card selected' : 'gallery-card'}>
+      <button className="gallery-thumb" onClick={() => onOpen(file)} type="button" aria-label={`Preview ${file.name}`}>
+        {file.thumb ? (
+          <img src={file.thumb} alt="" loading="lazy" />
+        ) : (
+          <span className="gallery-thumb-icon">{file.category === 'image' ? <Images size={26} /> : file.category === 'video' ? <Film size={26} /> : file.category === 'document' ? <FileText size={26} /> : <File size={26} />}</span>
+        )}
+      </button>
+      <button
+        className={selected ? 'gallery-select active' : 'gallery-select'}
+        onClick={() => onToggle(file.path)}
+        type="button"
+        aria-pressed={selected}
+        aria-label={selected ? `Deselect ${file.name}` : `Select ${file.name}`}
+      >
+        {selected && <Check size={14} />}
+      </button>
+      <div className="gallery-meta">
+        <strong title={file.name}>{file.name}</strong>
+        <small>{formatBytes(file.size)}{file.modifiedMs ? ` · ${formatModified(file.modifiedMs)}` : ''}</small>
+      </div>
+    </article>
+  )
+}, (previous, next) =>
+  previous.selected === next.selected &&
+  previous.file.path === next.file.path &&
+  previous.file.name === next.file.name &&
+  previous.file.category === next.file.category &&
+  previous.file.size === next.file.size &&
+  previous.file.modifiedMs === next.file.modifiedMs &&
+  previous.file.thumb === next.file.thumb,
+)
+
 function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onOpenAccount: () => void }) {
   const [activeView, setActiveView] = useState<'devices' | 'send' | 'receive' | 'transfers' | 'gallery' | 'settings'>('devices')
   const [deviceInfo, setDeviceInfo] = useState<SharingStartInfo | null>(null)
   const [devices, setDevices] = useState<SharingDeviceInfo[]>([])
   const [selectedDevices, setSelectedDevices] = useState<string[]>([])
   const [selectedItems, setSelectedItems] = useState<SelectedItem[]>([])
-  const [manualAddress, setManualAddress] = useState('')
   const [search, setSearch] = useState('')
   const [isDragging, setIsDragging] = useState(false)
   const [message, setMessage] = useState('')
@@ -431,7 +520,6 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
   const [pairingIncoming, setPairingIncoming] = useState<PairingRequestInfo[]>([])
   const [pairingOutgoing, setPairingOutgoing] = useState<PairingRequestInfo | null>(null)
   const [pickerBusy, setPickerBusy] = useState(false)
-  const [connectingManual, setConnectingManual] = useState(false)
   const [focusedDeviceId, setFocusedDeviceId] = useState('')
   const [receiveDirBusy, setReceiveDirBusy] = useState(false)
   const [galleryFiles, setGalleryFiles] = useState<GalleryFileInfo[]>([])
@@ -445,6 +533,8 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
   const [previewSaveMessage, setPreviewSaveMessage] = useState('')
   const [videoBlobUrl, setVideoBlobUrl] = useState<string | null>(null)
   const [savingGallery, setSavingGallery] = useState(false)
+  const [deletingGallery, setDeletingGallery] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState<string[] | null>(null)
   const previewRequestRef = useRef(0)
   const isAndroid = deviceInfo?.platform === 'Android'
 
@@ -499,15 +589,10 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
     }
   }, [])
 
-  useEffect(() => {
-    if (activeView === 'gallery') void loadGallery()
-  }, [activeView, loadGallery])
-
   // Videos cannot seek in the intercepted asset stream, so load the file as a
   // Blob and play from an object URL (seekable, fully buffered by the WebView).
   useEffect(() => {
     if (!previewFile || previewFile.category !== 'video' || previewFile.size > 64 * 1024 * 1024) {
-      setVideoBlobUrl(null)
       return
     }
     let cancelled = false
@@ -581,14 +666,39 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
     }
   }
 
-  const toggleGallerySelected = (path: string) => {
+  const deleteSelectedFiles = async (paths: string[]) => {
+    if (!paths.length || deletingGallery) return
+    setDeletingGallery(true)
+    try {
+      const results = await deleteGalleryFiles(paths)
+      const deleted = results.filter((result) => result.success)
+      const failed = results.filter((result) => !result.success)
+      setMessage(
+        failed.length
+          ? `Removed ${deleted.length} file(s); ${failed.length} could not be removed: ${failed[0].message}`
+          : `Removed ${deleted.length} file(s) from DeUnic.`,
+      )
+      const removedPaths = new Set(deleted.map((result) => result.path))
+      setGallerySelected((current) => current.filter((path) => !removedPaths.has(path)))
+      if (previewFile && removedPaths.has(previewFile.path)) closeGalleryPreview()
+      setConfirmingDelete(null)
+      await loadGallery()
+    } catch {
+      setMessage('Could not remove the selected downloads.')
+    } finally {
+      setDeletingGallery(false)
+    }
+  }
+
+  const toggleGallerySelected = useCallback((path: string) => {
     setGallerySelected((current) =>
       current.includes(path) ? current.filter((item) => item !== path) : [...current, path],
     )
-  }
+  }, [])
 
-  const openGalleryPreview = (file: GalleryFileInfo) => {
+  const openGalleryPreview = useCallback((file: GalleryFileInfo) => {
     const request = ++previewRequestRef.current
+    setVideoBlobUrl(null)
     setPreviewFile(file)
     setPreviewText(null)
     setPreviewSaveMessage('')
@@ -607,10 +717,11 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
         }
       })()
     }
-  }
+  }, [])
 
   const closeGalleryPreview = () => {
     previewRequestRef.current++
+    setVideoBlobUrl(null)
     setPreviewFile(null)
     setPreviewText(null)
     setPreviewTextLoading(false)
@@ -637,6 +748,14 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
     [galleryFiles, galleryCategoryFilter],
   )
 
+  const navigateToView = useCallback(
+    (view: 'devices' | 'send' | 'receive' | 'transfers' | 'gallery' | 'settings') => {
+      setActiveView(view)
+      if (view === 'gallery') void loadGallery()
+    },
+    [loadGallery],
+  )
+
   useEffect(() => {
     let cancelled = false
     const handleEvent = (event: NativeEvent) => {
@@ -661,6 +780,9 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
             current.filter((offer) => offer.incomingId !== event.offer.incomingId),
           )
           upsertTransfer(event.progress)
+          if (!event.progress.outgoing && event.progress.status === 'completed') {
+            void loadGallery()
+          }
           break
         case 'pairing_request':
           if (event.pairing.outgoing) {
@@ -695,21 +817,48 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
           break
       }
     }
+    const handleRefresh = () => {
+      void Promise.all([refreshDevices(), refreshTransfers(), refreshIncoming()])
+    }
+    const handleNavigate = (event: Event) => {
+      const view = (event as CustomEvent<unknown>).detail
+      if (
+        view === 'receive' || view === 'transfers' || view === 'devices' || view === 'gallery'
+      ) {
+        navigateToView(view)
+      }
+    }
     const unsubscribe = subscribeNativeEvents(handleEvent)
+    window.addEventListener('deunic:refresh', handleRefresh)
+    window.addEventListener('deunic:navigate', handleNavigate)
     void (async () => {
       try {
         const info = await startSharing()
+        if (!info.success) throw new Error('Native transfer listener did not start.')
         if (!cancelled) setDeviceInfo(info)
       } catch {
         if (!cancelled) setMessage('Could not connect to the native sharing service.')
       }
       await Promise.all([refreshDevices(), refreshTransfers(), refreshIncoming()])
     })()
+    // Devices-changed events can be missed (e.g. delivered before this
+    // listener subscribed), and heartbeat announcements intentionally do
+    // not re-fire them. Polling the cheap list calls keeps the device and
+    // transfer lists correct even when an event is dropped.
+    const poll = window.setInterval(() => {
+      if (document.hidden) return
+      void refreshDevices()
+      void refreshTransfers()
+      void refreshIncoming()
+    }, 3000)
     return () => {
       cancelled = true
+      window.clearInterval(poll)
       unsubscribe()
+      window.removeEventListener('deunic:refresh', handleRefresh)
+      window.removeEventListener('deunic:navigate', handleNavigate)
     }
-  }, [refreshDevices, refreshTransfers, refreshIncoming, upsertTransfer])
+  }, [loadGallery, navigateToView, refreshDevices, refreshTransfers, refreshIncoming, upsertTransfer])
 
   const toggleDevice = useCallback((id: string) => {
     setSelectedDevices((current) =>
@@ -792,15 +941,6 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
     }
     setMessage('')
     try {
-      const unpaired = devices.filter(
-        (device) => selectedDevices.includes(device.id) && !device.paired,
-      )
-      if (unpaired.length) {
-        setMessage(
-          `Pair first: ${unpaired.map((device) => device.name).join(', ')}. Use the Pair button on the Devices page.`,
-        )
-        return
-      }
       const ids = await sendNativeFiles(
         selectedItems.map((item) => item.path),
         selectedDevices,
@@ -815,23 +955,6 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
       await refreshTransfers()
     } catch (error) {
       setMessage(errorText(error))
-    }
-  }
-
-  async function connectManual() {
-    const address = manualAddress.trim()
-    if (!address || connectingManual) return
-    setConnectingManual(true)
-    setMessage('')
-    try {
-      const device = await connectManualAddress(address)
-      setManualAddress('')
-      setMessage(`Found "${device.name}" (${address}).`)
-      await refreshDevices()
-    } catch (error) {
-      setMessage(`Could not connect: ${errorText(error)}`)
-    } finally {
-      setConnectingManual(false)
     }
   }
 
@@ -899,10 +1022,37 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
     [refreshTransfers],
   )
 
+  const dismissTransfer = useCallback(async (transferId: string) => {
+    setTransfers((current) => current.filter((t) => t.transferId !== transferId))
+    try {
+      const ok = await dismissNativeTransfer(transferId)
+      if (!ok) await refreshTransfers()
+    } catch (error) {
+      setMessage(errorText(error))
+      await refreshTransfers()
+    }
+  }, [refreshTransfers])
+
+  const clearFinishedTransfers = useCallback(async () => {
+    const finished = new Set(
+      transfers
+        .filter((t) => ['completed', 'failed', 'cancelled'].includes(t.status))
+        .map((t) => t.transferId),
+    )
+    if (!finished.size) return
+    setTransfers((current) => current.filter((t) => !finished.has(t.transferId)))
+    try {
+      await clearFinishedNativeTransfers()
+    } catch (error) {
+      setMessage(errorText(error))
+      await refreshTransfers()
+    }
+  }, [refreshTransfers, transfers])
+
   const filteredDevices = useMemo(
     () =>
       devices.filter((device) =>
-        `${device.name} ${device.platform} ${device.address}`.toLowerCase().includes(search.toLowerCase()),
+        `${device.name} ${device.platform}`.toLowerCase().includes(search.toLowerCase()),
       ),
     [devices, search],
   )
@@ -919,13 +1069,33 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
       ).length,
     [transfers],
   )
+  const activeTransfers = useMemo(
+    () =>
+      transfers.filter((transfer) =>
+        ['pending', 'waiting_approval', 'preparing', 'transferring'].includes(transfer.status),
+      ),
+    [transfers],
+  )
+  const attentionTransfers = useMemo(
+    () =>
+      transfers.filter((transfer) =>
+        ['failed', 'cancelled'].includes(transfer.status),
+      ),
+    [transfers],
+  )
+  const completedTransfers = useMemo(
+    () =>
+      transfers.filter((transfer) => transfer.status === 'completed'),
+    [transfers],
+  )
+  const finishedCount = attentionTransfers.length + completedTransfers.length
   const attentionCount = incomingOffers.length + pairingIncoming.length
 
   return (
     <main className="sharing-shell">
       <header className="mobile-topbar">
         <button className="brand mobile-brand-button" onClick={() => setActiveView('devices')} type="button">
-          <span className="brand-mark"><Sparkles size={16} /></span><span>DeUnic</span>
+          <span className="brand-mark"><img className="brand-logo" src={logoGlyph} alt="" /></span><span>DeUnic</span>
         </button>
         <span className="mobile-status"><Wifi size={13} />{devices.length ? `${devices.length} nearby` : 'LAN'}</span>
         <button className="mobile-account-button" onClick={onOpenAccount} type="button" aria-label="Account settings">
@@ -934,14 +1104,14 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
       </header>
       <aside className="sharing-sidebar">
         <button className="brand sharing-brand" onClick={() => setActiveView('devices')} type="button">
-          <span className="brand-mark"><Sparkles size={18} /></span><span>DeUnic</span>
+          <span className="brand-mark"><img className="brand-logo" src={logoGlyph} alt="" /></span><span>DeUnic</span>
         </button>
         <nav className="sharing-nav" aria-label="File sharing">
           <button className={activeView === 'devices' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('devices')} type="button"><MonitorSmartphone size={18} /><span>Devices</span>{devices.length > 0 && <b>{devices.length}</b>}</button>
           <button className={activeView === 'send' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('send')} type="button"><Send size={18} /><span>Send</span>{selectedItems.length > 0 && <b>{selectedItems.length}</b>}</button>
           <button className={activeView === 'receive' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('receive')} type="button"><Upload size={18} /><span>Receive</span>{attentionCount > 0 && <b>{attentionCount}</b>}</button>
           <button className={activeView === 'transfers' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('transfers')} type="button"><RefreshCw size={18} /><span>Transfers</span>{activeTransferCount > 0 && <b>{activeTransferCount}</b>}</button>
-          {isAndroid && <button className={activeView === 'gallery' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('gallery')} type="button"><Images size={18} /><span>Gallery</span></button>}
+          {isAndroid && <button className={activeView === 'gallery' ? 'nav-item active' : 'nav-item'} onClick={() => navigateToView('gallery')} type="button"><Images size={18} /><span>Gallery</span></button>}
           <button className={activeView === 'settings' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('settings')} type="button"><Settings size={18} /><span>Settings</span></button>
         </nav>
         <button className="profile-row" onClick={onOpenAccount} type="button" aria-label="Account settings">
@@ -954,7 +1124,7 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
         <button className={activeView === 'send' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setActiveView('send')} type="button"><Send size={19} /><span>Send</span>{selectedItems.length > 0 && <b>{selectedItems.length}</b>}</button>
         <button className={activeView === 'receive' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setActiveView('receive')} type="button"><Upload size={19} /><span>Receive</span>{attentionCount > 0 && <b>{attentionCount}</b>}</button>
         <button className={activeView === 'transfers' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setActiveView('transfers')} type="button"><RefreshCw size={19} /><span>Transfers</span>{activeTransferCount > 0 && <b>{activeTransferCount}</b>}</button>
-        {isAndroid && <button className={activeView === 'gallery' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setActiveView('gallery')} type="button"><Images size={19} /><span>Gallery</span></button>}
+        {isAndroid && <button className={activeView === 'gallery' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => navigateToView('gallery')} type="button"><Images size={19} /><span>Gallery</span></button>}
         <button className={activeView === 'settings' ? 'mobile-nav-item active' : 'mobile-nav-item'} onClick={() => setActiveView('settings')} type="button"><Settings size={19} /><span>Settings</span></button>
       </nav>
 
@@ -974,7 +1144,7 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
           <div className="devices-layout">
             <div className="devices-main">
             <header className="sharing-header"><div><span className="eyebrow">LAN network</span><h1>Nearby devices</h1></div><button className="icon-button" onClick={() => void refreshDevices()} type="button" aria-label="Refresh"><RefreshCw size={17} /></button></header>
-            <div className="search-row"><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Device name or IP address" /></div>
+            <div className="search-row"><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search by device name" /></div>
             <div className="device-grid">
               {filteredDevices.map((device) => (
                 <DeviceCard
@@ -989,7 +1159,7 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
               ))}
               {!filteredDevices.length && <div className="empty-state"><span><Wifi size={23} /></span><h2>No nearby devices</h2><p>Open DeUnic on another device on the same local network. It will appear here automatically.</p></div>}
             </div>
-            <p className="devices-hint">Select a device to view its details. Pairing is required before sending, and the receiving device must accept each transfer.</p>
+            <p className="devices-hint">Select a device to view its details. Any nearby device can send to you — nothing downloads until you accept the request on the Receive page.</p>
             </div>
             {focusedDevice && (
               <aside className="device-details" aria-label="Device details">
@@ -1003,10 +1173,8 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
                 <dl className="details-list">
                   <div><dt>Type</dt><dd>{deviceTypeLabel(focusedDevice.platform)}</dd></div>
                   <div><dt>Operating system</dt><dd>{focusedDevice.platform}</dd></div>
-                  <div><dt>Status</dt><dd>Available on this network</dd></div>
-                  <div><dt>IP address</dt><dd>{focusedDevice.address}</dd></div>
-                  <div><dt>Transfer port</dt><dd>{focusedDevice.transferPort}</dd></div>
-                  <div><dt>Pairing</dt><dd>{focusedDevice.paired ? 'Paired (trusted)' : 'Not paired'}</dd></div>
+                  <div><dt>Status</dt><dd>Online</dd></div>
+                  <div><dt>Connection</dt><dd>{focusedDevice.paired ? 'Trusted (paired)' : 'Not paired yet'}</dd></div>
                   <div><dt>Fingerprint</dt><dd><code>{focusedDevice.fingerprint}</code></dd></div>
                 </dl>
                 <div className="details-actions">
@@ -1086,11 +1254,26 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
 
         {activeView === 'transfers' && (
           <>
-            <header className="sharing-header"><div><span className="eyebrow">Transfer manager</span><h1>Transfers</h1></div><button className="icon-button" onClick={() => void refreshTransfers()} type="button" aria-label="Refresh"><RefreshCw size={17} /></button></header>
-            {!transfers.length && <div className="empty-state receive-empty"><span><RefreshCw size={23} /></span><h2>No transfers yet</h2><p>Active, completed, and failed transfers will appear here.</p></div>}
-            {transfers.map((transfer) => (
-              <TransferCard key={transfer.transferId} onCancel={cancelTransfer} onRetry={retryTransfer} transfer={transfer} />
+            <header className="sharing-header">
+              <div><span className="eyebrow">Transfer manager</span><h1>Transfers</h1></div>
+              <div className="header-actions">
+                <button className="mini-button" disabled={!finishedCount} onClick={() => void clearFinishedTransfers()} type="button"><Trash2 size={13} />Clear finished</button>
+                <button className="icon-button" onClick={() => void refreshTransfers()} type="button" aria-label="Refresh"><RefreshCw size={17} /></button>
+              </div>
+            </header>
+            {activeTransfers.length > 0 && <h2 className="section-heading">Active <span>{activeTransfers.length}</span></h2>}
+            {activeTransfers.map((transfer) => (
+              <TransferCard key={transfer.transferId} onCancel={cancelTransfer} onDismiss={dismissTransfer} onRetry={retryTransfer} transfer={transfer} />
             ))}
+            {attentionTransfers.length > 0 && <h2 className="section-heading section-heading-alert">Needs attention <span>{attentionTransfers.length}</span></h2>}
+            {attentionTransfers.map((transfer) => (
+              <TransferCard key={transfer.transferId} onCancel={cancelTransfer} onDismiss={dismissTransfer} onRetry={retryTransfer} transfer={transfer} />
+            ))}
+            {completedTransfers.length > 0 && <h2 className="section-heading">Completed <span>{completedTransfers.length}</span></h2>}
+            {completedTransfers.map((transfer) => (
+              <TransferCard key={transfer.transferId} onCancel={cancelTransfer} onDismiss={dismissTransfer} onRetry={retryTransfer} transfer={transfer} />
+            ))}
+            {!transfers.length && <div className="empty-state receive-empty"><span><RefreshCw size={23} /></span><h2>No transfers yet</h2><p>Files you send or receive will appear here while they transfer. Completed and failed transfers can be cleared at any time.</p></div>}
           </>
         )}
 
@@ -1118,6 +1301,7 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
               <div className="gallery-selectbar">
                 <span>{gallerySelected.length} selected</span>
                 <button className="mini-button" disabled={savingGallery} onClick={() => void saveSelectedToDevice(gallerySelected, false)} type="button"><Save size={14} />{savingGallery ? 'Saving…' : 'Save to device'}</button>
+                <button className="mini-button cancel-button" disabled={deletingGallery} onClick={() => setConfirmingDelete([...gallerySelected])} type="button">Remove</button>
                 <button className="mini-button" disabled={savingGallery} onClick={() => setGallerySelected([])} type="button">Clear</button>
               </div>
             )}
@@ -1142,33 +1326,15 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
             )}
 
             <div className="gallery-grid">
-              {filteredGalleryFiles.map((file) => {
-                const selected = gallerySelected.includes(file.path)
-                return (
-                  <article className={selected ? 'gallery-card selected' : 'gallery-card'} key={file.path}>
-                    <button className="gallery-thumb" onClick={() => openGalleryPreview(file)} type="button" aria-label={`Preview ${file.name}`}>
-                      {file.thumb ? (
-                        <img src={file.thumb} alt="" loading="lazy" />
-                      ) : (
-                        <span className="gallery-thumb-icon">{file.category === 'image' ? <Images size={26} /> : file.category === 'video' ? <Film size={26} /> : file.category === 'document' ? <FileText size={26} /> : <File size={26} />}</span>
-                      )}
-                    </button>
-                    <button
-                      className={selected ? 'gallery-select active' : 'gallery-select'}
-                      onClick={() => toggleGallerySelected(file.path)}
-                      type="button"
-                      aria-pressed={selected}
-                      aria-label={selected ? `Deselect ${file.name}` : `Select ${file.name}`}
-                    >
-                      {selected && <Check size={14} />}
-                    </button>
-                    <div className="gallery-meta">
-                      <strong title={file.name}>{file.name}</strong>
-                      <small>{formatBytes(file.size)}{file.modifiedMs ? ` · ${formatModified(file.modifiedMs)}` : ''}</small>
-                    </div>
-                  </article>
-                )
-              })}
+              {filteredGalleryFiles.map((file) => (
+                <GalleryCard
+                  file={file}
+                  key={file.path}
+                  onOpen={openGalleryPreview}
+                  onToggle={toggleGallerySelected}
+                  selected={gallerySelected.includes(file.path)}
+                />
+              ))}
             </div>
           </>
         )}
@@ -1197,11 +1363,7 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
               <h2>Network</h2>
               <div className="settings-card">
                 <div className="settings-row"><span>Nearby devices</span><strong>{devices.length ? `${devices.length} found` : 'None found'}</strong></div>
-                <p className="settings-note">Discovery is automatic while DeUnic is open. Devices on the same local network appear in the Devices list. If a device is not listed, connect by IP address:</p>
-                <div className="manual-row settings-manual">
-                  <input value={manualAddress} onChange={(event) => setManualAddress(event.target.value)} placeholder="Manual IP address (e.g. 192.168.1.20)" onKeyDown={(event) => { if (event.key === 'Enter') void connectManual() }} />
-                  <button disabled={connectingManual} onClick={() => void connectManual()} type="button"><Plus size={16} />{connectingManual ? 'Connecting…' : 'Connect'}</button>
-                </div>
+                <p className="settings-note">Discovery is fully automatic while DeUnic is open: devices on the same Wi-Fi/LAN appear in the Devices list on their own, and disappear when they close. No IP address or network setup is ever needed — just open DeUnic on both devices.</p>
               </div>
             </section>
 
@@ -1271,7 +1433,20 @@ function SharingApp({ accountEmail, onOpenAccount }: { accountEmail: string; onO
             {previewSaveMessage && <p className="settings-note" role="status">{previewSaveMessage}</p>}
             <div className="gallery-preview-actions">
               <button className="mini-button" disabled={savingGallery} onClick={() => void saveSelectedToDevice([previewFile.path], true)} type="button"><Save size={14} />{savingGallery ? 'Saving…' : 'Save to device'}</button>
+              <button className="mini-button cancel-button" disabled={deletingGallery} onClick={() => setConfirmingDelete([previewFile.path])} type="button">Remove</button>
               <button className="mini-button" onClick={closeGalleryPreview} type="button">Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {confirmingDelete && (
+        <div className="gallery-preview-overlay" role="dialog" aria-modal="true" aria-label="Confirm permanent deletion">
+          <div className="gallery-delete-dialog">
+            <h2>Remove downloaded files?</h2>
+            <p>{confirmingDelete.length} file(s) will be permanently deleted from DeUnic. This cannot be undone.</p>
+            <div className="gallery-preview-actions">
+              <button className="mini-button cancel-button" disabled={deletingGallery} onClick={() => setConfirmingDelete(null)} type="button">Cancel</button>
+              <button className="mini-button danger-button" disabled={deletingGallery} onClick={() => void deleteSelectedFiles(confirmingDelete)} type="button">{deletingGallery ? 'Removing…' : 'Delete permanently'}</button>
             </div>
           </div>
         </div>

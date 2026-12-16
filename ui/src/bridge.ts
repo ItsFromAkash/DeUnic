@@ -383,6 +383,16 @@ export async function retryNativeTransfer(transferId: string): Promise<boolean> 
   return Boolean(reply.success)
 }
 
+export async function dismissNativeTransfer(transferId: string): Promise<boolean> {
+  const reply = asObject(await requestNativeOperation('sharing_dismiss', { transferId }))
+  return Boolean(reply.success)
+}
+
+export async function clearFinishedNativeTransfers(): Promise<number> {
+  const reply = asObject(await requestNativeOperation('sharing_clear_finished'))
+  return Number(reply.removed ?? 0)
+}
+
 export async function listNativeTransfers(): Promise<TransferProgressInfo[]> {
   const reply = asObject(await requestNativeOperation('sharing_transfers'))
   const transfers = Array.isArray(reply.transfers) ? reply.transfers : []
@@ -413,22 +423,6 @@ export async function unpairNativeDevice(deviceId: string): Promise<boolean> {
   return Boolean(reply.success)
 }
 
-export async function connectManualAddress(address: string, port = 47778): Promise<SharingDeviceInfo> {
-  const reply = asObject(await requestNativeOperation('sharing_connect_manual', { address, port }))
-  if (!reply.success) {
-    throw new Error(String(reply.message ?? 'Could not reach device at that address.'))
-  }
-  const device = asObject(reply.device)
-  return {
-    id: String(device.id ?? ''),
-    name: String(device.name ?? ''),
-    platform: String(device.platform ?? ''),
-    address: String(device.address ?? address),
-    transferPort: Number(device.transferPort ?? port),
-    fingerprint: String(device.fingerprint ?? ''),
-    paired: Boolean(device.paired),
-  }
-}
 
 export interface SetReceiveDirResult {
   success: boolean
@@ -490,6 +484,25 @@ export async function saveGalleryFiles(paths: string[]): Promise<GallerySaveResu
     return {
       path: String(result.path ?? ''),
       status: status === 'saved' || status === 'exists' ? status : 'error',
+      message: String(result.message ?? ''),
+    }
+  })
+}
+
+export interface GalleryDeleteResult {
+  path: string
+  success: boolean
+  message: string
+}
+
+export async function deleteGalleryFiles(paths: string[]): Promise<GalleryDeleteResult[]> {
+  const reply = asObject(await requestNativeOperation('gallery_delete', { paths }, 60_000))
+  const results = Array.isArray(reply.results) ? reply.results : []
+  return results.map((value) => {
+    const result = asObject(value)
+    return {
+      path: String(result.path ?? ''),
+      success: Boolean(result.success),
       message: String(result.message ?? ''),
     }
   })
