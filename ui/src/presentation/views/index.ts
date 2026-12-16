@@ -1,0 +1,6 @@
+export { DevicesView } from './DevicesView'
+export { SendView } from './SendView'
+export { ReceiveView } from './ReceiveView'
+export { TransfersView } from './TransfersView'
+export { GalleryView } from './GalleryView'
+export { SettingsView } from './SettingsView'

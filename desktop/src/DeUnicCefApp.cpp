@@ -35,16 +35,14 @@
 namespace {
 
 #if defined(__linux__)
-// The window icon must be applied to the CefWindow (the top-level window),
-// never to the browser: during CefBrowserView creation the browser host's
-// window handle is not yet the top-level GtkWindow, and feeding that child
-// widget to gtk_window_set_icon_from_file segfaulted in GTK (verified in a
-// coredump: gtk_window_set_icon <- applyWindowIcon <- OnAfterCreated).
-// GTK_IS_WINDOW also guards the handle type before any GTK call.
-void applyWindowIcon(CefRefPtr<CefWindow> window) {
-    if (!window) return;
-    const auto handle = reinterpret_cast<void*>(window->GetWindowHandle());
-    if (!handle || !GTK_IS_WINDOW(handle)) return;
+// Use GTK's per-process default icon instead of touching a window handle:
+// during CefWindow creation the native handle is not reliably the top-level
+// GtkWindow (feeding it to gtk_window_set_icon_from_file segfaulted in GTK,
+// and even type-checking the handle is unsafe when it is not a GObject).
+// The default icon applies to every window GTK creates for this process;
+// dock/taskbar association additionally comes from deunic.desktop.
+void applyWindowIcon(CefRefPtr<CefWindow>) {
+    gtk_init_check(nullptr, nullptr);
     char exePath[4096]{};
     const ssize_t length = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
     if (length <= 0) return;
@@ -54,8 +52,7 @@ void applyWindowIcon(CefRefPtr<CefWindow> window) {
     std::error_code ec;
     if (!std::filesystem::exists(iconPath, ec)) return;
     GError* error = nullptr;
-    gtk_window_set_icon_from_file(
-        GTK_WINDOW(handle), iconPath.c_str(), &error);
+    gtk_window_set_default_icon_from_file(iconPath.c_str(), &error);
     if (error) g_error_free(error);
 }
 #endif

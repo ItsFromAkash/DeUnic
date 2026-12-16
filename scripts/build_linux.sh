@@ -21,6 +21,10 @@ cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release \
     -DDEUNIC_BUILD_LINUX=ON -DCEF_ROOT="${ROOT}/third_party/cef"
 cmake --build build/linux --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 
+if [[ ! -f build/linux/unic.png ]]; then
+    echo "Warning: build/linux/unic.png (window icon) is missing." >&2
+fi
+
 if [[ "${1:-}" == "--build-only" ]]; then
     exit 0
 fi

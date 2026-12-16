@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEVICE="${ANDROID_DEVICE:-192.168.43.1:5555}"
 
+if [[ "${1:-}" != "" && "${1}" != "--build-only" ]]; then
+    echo "Usage: $0 [--build-only]" >&2
+    exit 2
+fi
+
+if [[ -z "${ANDROID_HOME:-}" && -d "${HOME}/Android/Sdk" ]]; then
+    export ANDROID_HOME="${HOME}/Android/Sdk"
+fi
+
 java_major() {
     local java_bin="$1"
     "$java_bin" -version 2>&1 |
@@ -33,6 +42,14 @@ fi
 cd mobile/android
 ./gradlew --no-daemon assembleDebug
 APK="app/build/outputs/apk/debug/app-debug.apk"
+if [[ ! -f "${APK}" ]]; then
+    echo "APK was not produced: ${APK}" >&2
+    exit 1
+fi
+if [[ "${1:-}" == "--build-only" ]]; then
+    echo "Built ${APK}"
+    exit 0
+fi
 adb connect "${DEVICE}" >/dev/null 2>&1 || true
 if ! adb -s "${DEVICE}" get-state 2>/dev/null | grep -q '^device$'; then
     echo "ADB device is not available: ${DEVICE}" >&2
