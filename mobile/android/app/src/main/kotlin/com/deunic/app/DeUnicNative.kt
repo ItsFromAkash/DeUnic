@@ -25,13 +25,15 @@ object DeUnicNative {
 
     external fun listDevices(): String
 
-    external fun probeManual(address: String, port: Int): String
-
     external fun sendFiles(paths: Array<String>, deviceIds: Array<String>): String
 
     external fun cancelTransfer(transferId: String): Boolean
 
     external fun retryTransfer(transferId: String): Boolean
+
+    external fun dismissTransfer(transferId: String): Boolean
+
+    external fun clearFinishedTransfers(): Int
 
     external fun listTransfers(): String
 

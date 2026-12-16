@@ -1,15 +1,19 @@
 package com.deunic.app
 
+import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.ContentValues
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.content.pm.PackageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -40,7 +44,12 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private val nativeExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val sharingExecutor: ExecutorService = Executors.newCachedThreadPool()
-    private var multicastLock: WifiManager.MulticastLock? = null
+    private var eventReceiverRegistered = false
+    private val transferEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            intent?.getStringExtra(TransferForegroundService.EXTRA_EVENT_JSON)?.let(::onNativeEvent)
+        }
+    }
 
     private var pendingPickRequestId: String? = null
     private var pendingPickFolder = false
@@ -55,17 +64,8 @@ class MainActivity : Activity() {
         webView.isHorizontalScrollBarEnabled = false
         setContentView(webView)
 
-        val wifi = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
-        multicastLock = wifi?.createMulticastLock("deunic-discovery")?.apply {
-            setReferenceCounted(false)
-            try {
-                acquire()
-            } catch (error: RuntimeException) {
-                Log.w("DeUnic", "Could not acquire multicast lock", error)
-            }
-        }
-
-        DeUnicNative.setEventBridge(this)
+        startTransferService()
+        requestNotificationPermissionIfNeeded()
 
         val settings: WebSettings = webView.settings
         settings.javaScriptEnabled = true
@@ -86,22 +86,78 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onDestroy() {
-        try {
-            DeUnicNative.setEventBridge(null)
-            DeUnicNative.stopSharing()
-        } catch (error: RuntimeException) {
-            Log.w("DeUnic", "Native sharing shutdown failed", error)
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(TransferForegroundService.ACTION_NATIVE_EVENT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(transferEventReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(transferEventReceiver, filter)
         }
+        eventReceiverRegistered = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webView.postDelayed({
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new Event('deunic:refresh'));",
+                null
+            )
+        }, 250)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchNotificationRoute(intent)
+    }
+
+    override fun onStop() {
+        if (eventReceiverRegistered) {
+            unregisterReceiver(transferEventReceiver)
+            eventReceiverRegistered = false
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
         nativeExecutor.shutdown()
         sharingExecutor.shutdown()
-        try {
-            multicastLock?.release()
-        } catch (error: RuntimeException) {
-            Log.w("DeUnic", "Multicast lock release failed", error)
-        }
-        multicastLock = null
         super.onDestroy()
+    }
+
+    private fun startTransferService() {
+        try {
+            val service = Intent(this, TransferForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(service)
+            } else {
+                startService(service)
+            }
+        } catch (error: RuntimeException) {
+            Log.e("DeUnic", "Could not start background transfer service", error)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+        }
+    }
+
+    private fun dispatchNotificationRoute(intent: Intent?) {
+        val view = intent?.getStringExtra(TransferForegroundService.EXTRA_OPEN_VIEW) ?: return
+        val safeView = if (view == "receive" || view == "transfers" || view == "gallery") view else "devices"
+        webView.post {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('deunic:navigate',{detail:${JSONObject.quote(safeView)}}));",
+                null
+            )
+        }
     }
 
     // ---- sharing dispatch ----
@@ -135,6 +191,11 @@ class MainActivity : Activity() {
                 "sharing_retry" -> boolReply(
                     DeUnicNative.retryTransfer(request.optString("transferId"))
                 )
+                "sharing_dismiss" -> boolReply(
+                    DeUnicNative.dismissTransfer(request.optString("transferId"))
+                )
+                "sharing_clear_finished" ->
+                    "{\"success\":true,\"removed\":${DeUnicNative.clearFinishedTransfers()}}"
                 "sharing_transfers" -> DeUnicNative.listTransfers()
                 "sharing_incoming" -> DeUnicNative.listIncoming()
                 "respond_incoming" -> {
@@ -157,14 +218,11 @@ class MainActivity : Activity() {
                 "sharing_unpair" -> boolReply(
                     DeUnicNative.unpair(request.optString("deviceId"))
                 )
-                "sharing_connect_manual" -> DeUnicNative.probeManual(
-                    request.optString("address"),
-                    request.optInt("port", 47778)
-                )
                 "sharing_set_receive_dir" ->
                     "{\"success\":false,\"error\":\"Download location can be changed on desktop.\"}"
                 "gallery_list" -> galleryListJson()
                 "gallery_save" -> gallerySaveJson(request.optJSONArray("paths") ?: JSONArray())
+                "gallery_delete" -> galleryDeleteJson(request.optJSONArray("paths") ?: JSONArray())
                 "gallery_read_text" -> galleryReadTextJson(request.optString("path"))
                 else -> NATIVE_ERROR_REPLY
             }
@@ -482,6 +540,36 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 Log.e("DeUnic", "Gallery save failed", error)
                 result.put("status", "error").put("message", "Could not save to device storage.")
+            }
+            results.put(result)
+        }
+        return JSONObject().put("success", true).put("results", results).toString()
+    }
+
+    private fun galleryDeleteJson(paths: JSONArray): String {
+        val results = JSONArray()
+        for (index in 0 until paths.length()) {
+            val relative = paths.optString(index)
+            val result = JSONObject().put("path", relative)
+            if (relative.endsWith(".part", ignoreCase = true) ||
+                relative.startsWith(".deunic", ignoreCase = true)
+            ) {
+                result.put("success", false).put("message", "This file cannot be removed.")
+                results.put(result)
+                continue
+            }
+            val file = resolveGalleryFile(relative)
+            if (file == null) {
+                result.put("success", false).put("message", "File not found.")
+            } else {
+                try {
+                    val deleted = file.delete()
+                    result.put("success", deleted)
+                        .put("message", if (deleted) "Deleted." else "Could not delete the file.")
+                } catch (error: SecurityException) {
+                    Log.e("DeUnic", "Gallery delete failed", error)
+                    result.put("success", false).put("message", "Permission denied.")
+                }
             }
             results.put(result)
         }
@@ -856,6 +944,10 @@ class MainActivity : Activity() {
     }
 
     private inner class LocalAssetClient : WebViewClient() {
+        override fun onPageFinished(view: WebView, url: String) {
+            dispatchNotificationRoute(intent)
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
             !isLocalAsset(request.url)
 
@@ -905,6 +997,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQUEST_PICK = 4777
+        const val REQUEST_NOTIFICATIONS = 4778
         val GALLERY_DOCUMENT_EXTENSIONS = setOf(
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf",
             "odt", "ods", "odp", "epub", "txt", "md", "csv", "log"
@@ -918,16 +1011,18 @@ class MainActivity : Activity() {
             "sharing_send",
             "sharing_cancel",
             "sharing_retry",
+            "sharing_dismiss",
+            "sharing_clear_finished",
             "sharing_transfers",
             "sharing_incoming",
             "respond_incoming",
             "sharing_pair",
             "respond_pairing",
             "sharing_unpair",
-            "sharing_connect_manual",
             "sharing_set_receive_dir",
             "gallery_list",
             "gallery_save",
+            "gallery_delete",
             "gallery_read_text"
         )
 

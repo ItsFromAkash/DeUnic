@@ -102,7 +102,6 @@ struct SharingRuntime {
     std::mutex mutex;
     std::unique_ptr<deunic::LanDiscovery> discovery;
     std::unique_ptr<deunic::TransferManager> manager;
-    std::map<std::string, deunic::SharingDevice> manualPeers;
     bool started = false;
     std::string lastError;
 };
@@ -229,22 +228,25 @@ Java_com_deunic_app_DeUnicNative_startSharing(
             config.receiveDir = receive;
             config.listenPort = 47778;
             rt.manager = std::make_unique<deunic::TransferManager>(config);
+            if (!rt.manager->start([](const deunic::TransferEvent& event) {
+                    deliverEventToJava(deunic::transferEventJson(event));
+                })) {
+                rt.manager.reset();
+                return toJava(env, "{\"success\":false,\"message\":\"Could not start the local file-transfer listener.\"}");
+            }
             rt.discovery = std::make_unique<deunic::LanDiscovery>();
             rt.discovery->setOnDevicesChanged([] {
                 deliverEventToJava("{\"kind\":\"devices_changed\"}");
+            });
+            auto* discoveryPtr = rt.discovery.get();
+            rt.manager->setDeviceResolver([discoveryPtr](const std::string& deviceId) {
+                return discoveryPtr->findDevice(deviceId);
             });
             rt.discovery->start(rt.manager->identity().deviceId,
                                 rt.manager->config().deviceName,
                                 rt.manager->config().platform,
                                 47778,
                                 rt.manager->identity().fingerprint);
-            auto* discoveryPtr = rt.discovery.get();
-            rt.manager->setDeviceResolver([discoveryPtr](const std::string& deviceId) {
-                return discoveryPtr->findDevice(deviceId);
-            });
-            rt.manager->start([](const deunic::TransferEvent& event) {
-                deliverEventToJava(deunic::transferEventJson(event));
-            });
             rt.started = true;
         }
         const auto& identity = rt.manager->identity();
@@ -270,7 +272,6 @@ Java_com_deunic_app_DeUnicNative_stopSharing(JNIEnv*, jobject) {
     if (rt.discovery) rt.discovery->stop();
     rt.manager.reset();
     rt.discovery.reset();
-    rt.manualPeers.clear();
     rt.started = false;
 }
 
@@ -283,8 +284,6 @@ Java_com_deunic_app_DeUnicNative_listDevices(JNIEnv* env, jobject) {
         for (const auto& device : rt.discovery->devices())
             merged[device.id] = device;
     }
-    for (const auto& [id, device] : rt.manualPeers)
-        merged[id] = device;
     std::string out = "{\"devices\":[";
     bool first = true;
     for (const auto& [id, device] : merged) {
@@ -294,24 +293,6 @@ Java_com_deunic_app_DeUnicNative_listDevices(JNIEnv* env, jobject) {
         out += deviceJson(device, paired);
     }
     out += "]}";
-    return toJava(env, out);
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_deunic_app_DeUnicNative_probeManual(JNIEnv* env, jobject, jstring address, jint port) {
-    auto& rt = runtime();
-    std::lock_guard<std::mutex> lock(rt.mutex);
-    if (!rt.manager) return toJava(env, "{\"success\":false,\"message\":\"Sharing not started.\"}");
-    const std::string addr = fromJava(env, address);
-    deunic::SharingDevice device;
-    const std::uint16_t usePort = port > 0 && port <= 65535
-        ? static_cast<std::uint16_t>(port) : 47778;
-    if (!rt.manager->probeManualPeer(addr, usePort, device))
-        return toJava(env, "{\"success\":false,\"message\":\"Could not reach device.\"}");
-    rt.manager->addManualPeer(device);
-    rt.manualPeers[device.id] = device;
-    const std::string out = "{\"success\":true,\"device\":" +
-        deviceJson(device, rt.manager->isPaired(device.id)) + "}";
     return toJava(env, out);
 }
 
@@ -357,6 +338,22 @@ Java_com_deunic_app_DeUnicNative_retryTransfer(JNIEnv* env, jobject, jstring tra
     std::lock_guard<std::mutex> lock(rt.mutex);
     if (!rt.manager) return JNI_FALSE;
     return rt.manager->retryTransfer(fromJava(env, transferId)) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_deunic_app_DeUnicNative_dismissTransfer(JNIEnv* env, jobject, jstring transferId) {
+    auto& rt = runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    if (!rt.manager) return JNI_FALSE;
+    return rt.manager->dismissTransfer(fromJava(env, transferId)) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_deunic_app_DeUnicNative_clearFinishedTransfers(JNIEnv* env, jobject) {
+    auto& rt = runtime();
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    if (!rt.manager) return 0;
+    return static_cast<jint>(rt.manager->clearFinishedTransfers());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
