@@ -41,6 +41,46 @@ int main() {
                    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
                "SHA-256 implementation should hash file content");
 
+        // Discovery announcements: only strictly valid real devices parse.
+        const std::string fingerprint(64, 'a');
+        const auto valid = deunic::parseDiscoveryAnnouncement(
+            "DEUNIC1|deunic-abc123|My Laptop|Linux|47778|" + fingerprint + "|app");
+        expect(valid.has_value(), "valid app announcement parses");
+        expect(!valid->testPeer, "app announcement is not a test peer");
+        expect(valid->transferPort == 47778, "transfer port parses");
+
+        const auto legacy = deunic::parseDiscoveryAnnouncement(
+            "DEUNIC1|deunic-abc123|My Laptop|Linux|47778|" + fingerprint);
+        expect(legacy.has_value() && !legacy->testPeer,
+               "legacy 6-field announcement still parses as an app");
+
+        const auto testPeer = deunic::parseDiscoveryAnnouncement(
+            "DEUNIC1|deunic-abc123|LanPeerSender|Linux-test|47778|" + fingerprint + "|test");
+        expect(testPeer.has_value() && testPeer->testPeer,
+               "kind=test / *-test platform is flagged as a test peer");
+        const auto oldTestPeer = deunic::parseDiscoveryAnnouncement(
+            "DEUNIC1|deunic-abc123|LanPeer|Linux-test|47778|" + fingerprint);
+        expect(oldTestPeer.has_value() && oldTestPeer->testPeer,
+               "older test binaries are caught by their -test platform");
+
+        expect(!deunic::parseDiscoveryAnnouncement(
+                    "DEUNIC1|deunic-abc123|My Laptop|Linux|0|" + fingerprint + "|app"),
+               "port zero is rejected");
+        expect(!deunic::parseDiscoveryAnnouncement(
+                    "DEUNIC1|deunic-abc123|My Laptop|Linux|70000|" + fingerprint + "|app"),
+               "out-of-range port must not wrap into a valid one");
+        expect(!deunic::parseDiscoveryAnnouncement(
+                    "DEUNIC1|deunic-abc123|My Laptop|Linux|abc|" + fingerprint + "|app"),
+               "non-numeric port is rejected");
+        expect(!deunic::parseDiscoveryAnnouncement(
+                    "DEUNIC1|deunic-abc123|My Laptop|Linux|47778|tooshort|app"),
+               "non-SHA-256 fingerprint is rejected");
+        expect(!deunic::parseDiscoveryAnnouncement(
+                    "DEUNIC1||My Laptop|Linux|47778|" + fingerprint + "|app"),
+               "empty device id is rejected");
+        expect(!deunic::parseDiscoveryAnnouncement("HELLO garbage"),
+               "foreign datagrams are rejected");
+
         std::filesystem::remove_all(temp);
     } catch (const std::exception& error) {
         std::cerr << "DeUnicSharingTest failed: " << error.what() << '\n';

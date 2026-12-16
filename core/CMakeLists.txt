@@ -10,6 +10,9 @@ add_library(deunic_core STATIC
 target_include_directories(deunic_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(deunic_core PUBLIC cxx_std_20)
 target_link_libraries(deunic_core PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+if(WIN32)
+    target_link_libraries(deunic_core PRIVATE iphlpapi)
+endif()
 
 if(BUILD_TESTING)
     add_executable(deunic_core_test tests/DeUnicCoreTest.cpp)

@@ -122,7 +122,18 @@ struct SharingDevice {
     std::uint16_t transferPort = 47778;
     std::string fingerprint;
     std::uint64_t lastSeenMs = 0;
+    // True for the deunic_lan_peer test harness (announces kind "test" and/or
+    // a "*-test" platform). Real apps ignore test peers unless the host
+    // explicitly opts in with setAcceptTestPeers(true), so a leftover test
+    // process can never masquerade as a user's device on the LAN.
+    bool testPeer = false;
 };
+
+// Strictly parses one DEUNIC1 discovery datagram. Returns std::nullopt for
+// anything malformed (wrong version, bad port, non-SHA-256 fingerprint,
+// empty/invalid id, name or platform) so stray UDP traffic and truncated
+// or spoofed announcements never become phantom devices.
+std::optional<SharingDevice> parseDiscoveryAnnouncement(std::string_view payload);
 
 enum class TransferStatus {
     Pending,
@@ -180,12 +191,18 @@ public:
     std::vector<SharingDevice> devices() const;
     std::optional<SharingDevice> findDevice(const std::string& deviceId) const;
     void setOnDevicesChanged(DevicesChangedCallback callback);
+    // Real apps leave both at false: they neither announce as test peers nor
+    // list them. deunic_lan_peer enables both so test processes can find
+    // each other while staying invisible to production apps.
+    void setAcceptTestPeers(bool accept) { acceptTestPeers_ = accept; }
+    void setAnnounceAsTestPeer(bool announce) { announceTestPeer_ = announce; }
 
 private:
     void discoveryLoop();
     bool sendDatagram(const std::string& payload,
                       const std::string& address,
-                      std::uint16_t port);
+                      std::uint16_t port,
+                      const std::string& localAddress = {});
 
     std::uint16_t port_;
     std::string deviceId_;
@@ -194,6 +211,8 @@ private:
     std::uint16_t transferPort_ = 47778;
     std::string fingerprint_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> acceptTestPeers_{false};
+    std::atomic<bool> announceTestPeer_{false};
     std::vector<std::thread> threads_;
     mutable std::mutex mutex_;
     mutable std::mutex callbackMutex_;
