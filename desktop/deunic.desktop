@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeUnic
+Comment=Fast, secure LAN file sharing for desktop and mobile
+Exec=deunic
+Icon=deunic
+StartupWMClass=deunic
+Terminal=false
+Categories=Network;FileTransfer;

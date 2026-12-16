@@ -59,13 +59,25 @@ if(DEUNIC_BUILD_LINUX OR DEUNIC_BUILD_WINDOWS)
         set_target_properties(deunic PROPERTIES
             BUILD_RPATH "$ORIGIN"
             INSTALL_RPATH "$ORIGIN")
+        add_custom_command(TARGET deunic POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/assets/icons/desktop/linux/hicolor/512x512/apps/unic.png"
+                "$<TARGET_FILE_DIR:deunic>/unic.png"
+            VERBATIM)
+        install(TARGETS deunic RUNTIME DESTINATION bin)
+        install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/desktop/linux/hicolor/512x512/apps/unic.png"
+            DESTINATION share/icons/hicolor/512x512/apps RENAME deunic.png)
+        install(FILES "${CMAKE_SOURCE_DIR}/assets/icons/desktop/linux/hicolor/scalable/apps/unic.svg"
+            DESTINATION share/icons/hicolor/scalable/apps RENAME deunic.svg)
+        install(FILES "${CMAKE_SOURCE_DIR}/desktop/deunic.desktop"
+            DESTINATION share/applications)
     endif()
 
     if(DEUNIC_BUILD_WINDOWS)
         if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
             message(FATAL_ERROR "DEUNIC_BUILD_WINDOWS requires Windows.")
         endif()
-        list(APPEND DEUNIC_DESKTOP_SOURCES desktop/src/main_win.cpp)
+        list(APPEND DEUNIC_DESKTOP_SOURCES desktop/src/main_win.cpp desktop/deunic.rc)
         add_executable(deunic WIN32 ${DEUNIC_DESKTOP_SOURCES})
         target_link_libraries(deunic PRIVATE deunic_core libcef_dll_wrapper cef_lib
             ${CEF_STANDARD_LIBS} SQLite::SQLite3 OpenSSL::Crypto ole32 shell32 uuid)
