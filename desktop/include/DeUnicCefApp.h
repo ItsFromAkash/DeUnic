@@ -17,7 +17,6 @@ struct DeUnicSharingState {
     std::mutex mutex;
     std::vector<std::string> pendingEvents;
     CefRefPtr<CefBrowser> browser;
-    std::map<std::string, deunic::SharingDevice> manualPeers;
 };
 
 using DeUnicSharingStatePtr = std::shared_ptr<DeUnicSharingState>;

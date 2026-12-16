@@ -25,6 +25,7 @@
 #include <sstream>
 
 #if defined(__linux__)
+#include <gtk/gtk.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -32,6 +33,32 @@
 #endif
 
 namespace {
+
+#if defined(__linux__)
+// The window icon must be applied to the CefWindow (the top-level window),
+// never to the browser: during CefBrowserView creation the browser host's
+// window handle is not yet the top-level GtkWindow, and feeding that child
+// widget to gtk_window_set_icon_from_file segfaulted in GTK (verified in a
+// coredump: gtk_window_set_icon <- applyWindowIcon <- OnAfterCreated).
+// GTK_IS_WINDOW also guards the handle type before any GTK call.
+void applyWindowIcon(CefRefPtr<CefWindow> window) {
+    if (!window) return;
+    const auto handle = reinterpret_cast<void*>(window->GetWindowHandle());
+    if (!handle || !GTK_IS_WINDOW(handle)) return;
+    char exePath[4096]{};
+    const ssize_t length = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    if (length <= 0) return;
+    exePath[length] = '\0';
+    const auto iconPath =
+        (std::filesystem::path(exePath).parent_path() / "unic.png").string();
+    std::error_code ec;
+    if (!std::filesystem::exists(iconPath, ec)) return;
+    GError* error = nullptr;
+    gtk_window_set_icon_from_file(
+        GTK_WINDOW(handle), iconPath.c_str(), &error);
+    if (error) g_error_free(error);
+}
+#endif
 
 constexpr cef_color_t kAppBackgroundColor = CefColorSetARGB(255, 10, 10, 10);
 
@@ -206,43 +233,6 @@ private:
     IMPLEMENT_REFCOUNTING(CompleteJsonTask);
 };
 
-class AsyncProbeTask final : public CefTask {
-public:
-    AsyncProbeTask(deunic::TransferManager& manager,
-                   DeUnicSharingStatePtr state,
-                   std::string address,
-                   std::uint16_t port,
-                   CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
-        : manager_(manager),
-          state_(std::move(state)),
-          address_(std::move(address)),
-          port_(port),
-          callback_(std::move(callback)) {}
-    void Execute() override {
-        deunic::SharingDevice device;
-        const bool ok = manager_.probeManualPeer(address_, port_, device);
-        if (!ok) {
-            CefPostTask(TID_UI, new CompleteJsonTask(callback_,
-                                                     "Could not reach device at " + address_, false));
-            return;
-        }
-        manager_.addManualPeer(device);
-        {
-            std::lock_guard<std::mutex> lock(state_->mutex);
-            state_->manualPeers[device.id] = device;
-        }
-        CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
-        reply->SetDictionary("device", deviceToDictionary(device, manager_.isPaired(device.id)));
-        CefPostTask(TID_UI, new CompleteJsonTask(callback_, cefWriteJson(reply), true));
-    }
-private:
-    deunic::TransferManager& manager_;
-    DeUnicSharingStatePtr state_;
-    std::string address_;
-    std::uint16_t port_;
-    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
-    IMPLEMENT_REFCOUNTING(AsyncProbeTask);
-};
 
 class DeliverEventsTask final : public CefTask {
 public:
@@ -422,11 +412,6 @@ private:
                 for (const auto& device : discovery_->devices())
                     merged[device.id] = device;
             }
-            if (state_) {
-                std::lock_guard<std::mutex> lock(state_->mutex);
-                for (const auto& [id, device] : state_->manualPeers)
-                    merged[id] = device;
-            }
             CefRefPtr<CefListValue> devices = CefListValue::Create();
             size_t index = 0;
             for (const auto& [id, device] : merged) {
@@ -462,6 +447,19 @@ private:
         if (method == "sharing_retry") {
             replyBool(callback, manager_->retryTransfer(
                 requestObject->GetString("transferId").ToString()));
+            return;
+        }
+        if (method == "sharing_dismiss") {
+            replyBool(callback, manager_->dismissTransfer(
+                requestObject->GetString("transferId").ToString()));
+            return;
+        }
+        if (method == "sharing_clear_finished") {
+            CefRefPtr<CefDictionaryValue> reply = CefDictionaryValue::Create();
+            reply->SetBool("success", true);
+            reply->SetInt("removed",
+                         static_cast<int>(manager_->clearFinishedTransfers()));
+            callback->Success(cefWriteJson(reply));
             return;
         }
         if (method == "sharing_transfers") {
@@ -514,18 +512,6 @@ private:
         if (method == "sharing_unpair") {
             replyBool(callback, manager_->unpair(
                 requestObject->GetString("deviceId").ToString()));
-            return;
-        }
-        if (method == "sharing_connect_manual") {
-            const std::string address = requestObject->GetString("address").ToString();
-            int port = requestObject->GetInt("port");
-            if (port <= 0 || port > 65535) port = 47778;
-            if (address.empty() || address.size() > 255) {
-                callback->Failure(-2, "Invalid address");
-                return;
-            }
-            CefPostTask(TID_IO, new AsyncProbeTask(*manager_, state_, address,
-                                                   static_cast<std::uint16_t>(port), callback));
             return;
         }
         if (method == "sharing_set_receive_dir") {
@@ -584,6 +570,15 @@ public:
         window->AddChildView(browserView_);
         window->SetToFillLayout();
         window->SetTitle("DeUnic");
+#if defined(__linux__)
+        applyWindowIcon(window);
+#elif defined(_WIN32)
+        if (const HWND hwnd = window->GetWindowHandle()) {
+            if (const HICON icon =
+                    LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101)))
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        }
+#endif
         window->Show();
     }
     void OnWindowBoundsChanged(CefRefPtr<CefWindow>,
@@ -637,12 +632,25 @@ void DeUnicCefApp::OnBeforeCommandLineProcessing(
     CefRefPtr<CefCommandLine> commandLine) {
     commandLine->AppendSwitch("allow-file-access-from-files");
 #if defined(__linux__)
-    if (const char* disableGpu = std::getenv("DEUNIC_CEF_DISABLE_GPU");
-        disableGpu && std::string_view(disableGpu) == "1") {
+    const auto envEquals = [](const char* name, std::string_view expected) {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == expected;
+    };
+    // Software rendering by default on Linux: DeUnic is a static list UI, and
+    // on machines whose VA-API/Vulkan driver cannot initialize (e.g. Intel
+    // iHD failing and falling back to the ancient i965 driver) Chromium's
+    // GPU process repeatedly aborts/restarts and burns a CPU core, which
+    // looked like the app itself pegging the CPU. DEUNIC_CEF_ENABLE_GPU=1
+    // opts back into hardware acceleration; DEUNIC_CEF_DISABLE_GPU=1 forces
+    // software rendering even then.
+    if (!envEquals("DEUNIC_CEF_ENABLE_GPU", "1") ||
+        envEquals("DEUNIC_CEF_DISABLE_GPU", "1")) {
         commandLine->AppendSwitch("disable-gpu");
     }
     commandLine->AppendSwitchWithValue(
-        "disable-features", "VaapiVideoDecoder,VaapiVideoEncoder");
+        "disable-features",
+        "VaapiVideoDecoder,VaapiVideoEncoder,VaapiVideoDecodeLinuxGL,"
+        "VaapiIgnoreDriverChecks");
 #else
     (void)commandLine;
 #endif
@@ -651,8 +659,14 @@ void DeUnicCefApp::OnBeforeCommandLineProcessing(
 void DeUnicCefApp::OnContextInitialized() {
     CefBrowserSettings settings;
     const std::string url = makeFileUrl(uiIndex_);
-    if (!core_)
-        throw std::logic_error("DeUnic core must be set before CEF initialization");
+    if (!core_) {
+        // Throwing through CEF's C callback aborts the process; fail the
+        // message loop cleanly instead (unreachable in normal startup,
+        // where SetCore runs before CefInitialize).
+        std::cerr << "DeUnic core must be set before CEF initialization" << std::endl;
+        CefQuitMessageLoop();
+        return;
+    }
     client_ = new Client(*core_, discovery_, manager_, state_, url);
     auto browserView = CefBrowserView::CreateBrowserView(
         client_, url, settings, nullptr, nullptr, new BrowserViewDelegate());
@@ -734,14 +748,21 @@ int RunDeUnicCef(CefMainArgs& args, const std::filesystem::path& dataDirectory) 
     discovery.setOnDevicesChanged([state] {
         DeUnicPushSharingEvent(state, "{\"kind\":\"devices_changed\"}");
     });
-    discovery.start(manager.identity().deviceId, displayName, platformName, 47778,
-                    manager.identity().fingerprint);
     manager.setDeviceResolver([&discovery](const std::string& deviceId) {
         return discovery.findDevice(deviceId);
     });
-    manager.start([state](const deunic::TransferEvent& event) {
-        DeUnicPushSharingEvent(state, deunic::transferEventJson(event));
-    });
+    if (!manager.start([state](const deunic::TransferEvent& event) {
+            DeUnicPushSharingEvent(state, deunic::transferEventJson(event));
+        })) {
+        std::cerr << "Could not start the local file-transfer listener on port 47778"
+                  << std::endl;
+        return 1;
+    }
+    if (const char* allowTest = std::getenv("DEUNIC_ALLOW_TEST_PEERS");
+        allowTest && std::string_view(allowTest) == "1")
+        discovery.setAcceptTestPeers(true);
+    discovery.start(manager.identity().deviceId, displayName, platformName, 47778,
+                    manager.identity().fingerprint);
 
     app->SetCore(core);
     app->SetSharing(discovery, manager, state);
@@ -755,11 +776,23 @@ int RunDeUnicCef(CefMainArgs& args, const std::filesystem::path& dataDirectory) 
     CefString(&settings.resources_dir_path) = UNIC_CEF_RESOURCES_DIR;
     CefString(&settings.locales_dir_path) =
         (std::filesystem::path(UNIC_CEF_RESOURCES_DIR) / "locales").string();
-    if (!CefInitialize(args, settings, app, nullptr))
-        throw std::runtime_error("CEF initialization failed");
+    if (!CefInitialize(args, settings, app, nullptr)) {
+        std::cerr << "CEF initialization failed" << std::endl;
+        discovery.stop();
+        manager.stop();
+        return 1;
+    }
     CefRunMessageLoop();
-    CefShutdown();
+    // Stop the LAN services before CefShutdown: their workers post events
+    // to CEF's UI thread, and posting after shutdown is use-after-free.
+    // Their destructors also stop them, but only after CEF is gone.
     discovery.stop();
     manager.stop();
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->browser = nullptr;
+        state->pendingEvents.clear();
+    }
+    CefShutdown();
     return 0;
 }
