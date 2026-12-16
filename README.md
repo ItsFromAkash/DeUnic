@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banners/readme-banner.png" alt="DeUnic" width="100%" /></p>
+
 # DeUnic
 
 DeUnic is a cross-platform authentication demo built around one shared C++ core
@@ -77,9 +79,12 @@ The build helper downloads the standard Linux CEF distribution into the ignored
 large. To build and launch in one step, run `./scripts/build_linux.sh`.
 
 The Linux executable and launch helpers use `/tmp` for CEF temporary files by
-default. To choose another writable directory, set `DEUNIC_CEF_TMPDIR`. If GPU
-rendering causes problems, try `DEUNIC_CEF_DISABLE_GPU=1 make linux`; software
-rendering may use more CPU.
+default. On Linux the app renders with software GPU compositing by default:
+the UI is a static list view, and on machines whose VA-API/Vulkan driver
+cannot initialize, Chromium's GPU process otherwise aborts and restarts in a
+loop that looks like the app pegging a CPU core. Set
+`DEUNIC_CEF_ENABLE_GPU=1` to opt back into hardware acceleration, or
+`DEUNIC_CEF_DISABLE_GPU=1` to force software rendering explicitly.
 
 ### Windows desktop
 
@@ -157,20 +162,41 @@ graphical windows.
 
 ## Local network sharing status
 
-The repository now includes the shared discovery and filesystem foundation:
+LAN sharing is implemented in the shared C++ core and used by both the
+desktop and Android hosts:
 
-- UDP broadcast/multicast discovery for desktop devices
-- Device de-duplication and stale-device removal
-- Relative-path validation and traversal protection
-- Recursive folder/file manifest construction
-- Streaming SHA-256 helper with a 64 KB buffer
-- CEF and Android generic native bridge hooks
-- React Nearby Devices, Send, Receive, and Transfer Manager screens
+- Automatic discovery with no manual IP entry: UDP subnet broadcast and
+  multicast (`239.255.80.85:47777`) on every LAN interface, plus a unicast
+  subnet-scan fallback every 12 seconds for networks that filter
+  broadcast/multicast. Devices heartbeat every 3 seconds and are removed
+  after 15 seconds without a heartbeat. Announcements are validated
+  strictly (version, device id, transfer port, SHA-256 fingerprint), and
+  the `deunic_lan_peer` test harness announces itself as a test peer
+  (`kind=test`, `Linux-test` platform) that real apps never list, so a
+  leftover test receiver cannot appear as a device.
+- Any device can send files or folders to any listed device
+  (desktop/mobile in any direction). Transfers are TLS-encrypted, the
+  receiver gets an Accept/Reject prompt (on Android also as notification
+  actions), and nothing downloads before Accept. Accepting also trusts the
+  peer's TLS fingerprint; explicit 6-digit pairing is still available.
+  Finished transfers can be dismissed individually or cleared in bulk, and
+  the in-memory history is capped so it cannot grow without bound.
+- Binary chunked streaming with per-file SHA-256 verification (persisted
+  and re-checked), automatic per-item retry on hash mismatch, resume from
+  the receiver's `.part` file, and cancel/retry.
+- Desktop: the download folder is chosen in Settings with the native
+  folder picker and remembered between restarts.
+- Android: received files appear in the in-app Gallery (preview, save to
+  device storage, delete). Transfers run in a foreground service holding a
+  Wi-Fi multicast lock, with notifications for incoming requests, live
+  progress, and completion.
 
-Secure pairing, TLS, TCP streaming transfers, incoming authorization, and
-resumable transfers are not complete. The UI intentionally does not claim or
-show fabricated transfer progress. See `Doc/map.md` section 9 for platform and
-security limitations.
+Firewall notes: desktop firewalls must allow inbound UDP 47777 and TCP
+47778 on private/home networks (Windows Firewall prompt, or
+`sudo ufw allow 47777/udp` / `sudo ufw allow 47778/tcp` on Linux). Some
+routers' client isolation blocks device-to-device traffic entirely; no app
+setting can override that. There is no iOS host in this repository yet, so
+iOS Local Network permission handling applies only once one exists.
 
 ## Repository layout
 
