@@ -124,8 +124,6 @@ public:
     void stop();
 
     void setDeviceResolver(DeviceResolver resolver);
-    void addManualPeer(const SharingDevice& device);
-    std::optional<SharingDevice> manualPeer(const std::string& deviceId) const;
 
     const DeviceIdentity& identity() const { return identity_; }
     const Config& config() const { return config_; }
@@ -133,8 +131,6 @@ public:
     bool setReceiveDir(const std::filesystem::path& dir, std::string& error);
     PairingStore& pairingStore() { return pairing_; }
     bool isPaired(const std::string& deviceId) const { return pairing_.isPaired(deviceId); }
-
-    bool probeManualPeer(const std::string& address, std::uint16_t port, SharingDevice& out);
 
     bool requestPairing(const std::string& peerId);
     void respondPairing(const std::string& incomingId, bool accept);
@@ -145,6 +141,12 @@ public:
                        const std::vector<std::filesystem::path>& sources);
     bool cancelTransfer(const std::string& transferId);
     bool retryTransfer(const std::string& transferId);
+    // Removes one finished (completed/failed/cancelled) transfer from the
+    // in-memory history. Active transfers cannot be dismissed; cancel them
+    // first. Returns false for unknown or still-active ids.
+    bool dismissTransfer(const std::string& transferId);
+    // Removes every finished transfer; returns how many were removed.
+    std::size_t clearFinishedTransfers();
     std::vector<TransferProgress> transfers() const;
 
     std::vector<IncomingOfferInfo> pendingIncoming() const;
@@ -161,10 +163,15 @@ private:
 
     void serverLoop();
     void handleConnection(std::intptr_t socket);
+    bool spawnWorker(std::function<void()> worker);
     void emit(const TransferEvent& event);
     void emitProgress(const std::shared_ptr<Session>& session);
     std::string newId(const char* prefix);
     std::optional<SharingDevice> resolvePeer(const std::string& peerId);
+    // Drops the oldest finished sessions beyond the history cap so a long
+    // running app cannot accumulate transfers (and poll payloads) forever.
+    // Caller must hold sessionsMutex_.
+    void pruneFinishedSessionsLocked(std::size_t keepFinished = 50);
     void runOutgoingSession(std::shared_ptr<Session> session);
     static bool waitDecision(const std::shared_ptr<PendingDecision>& decision,
                              int timeoutMs, const std::atomic<bool>* running);
@@ -179,12 +186,20 @@ private:
     mutable std::mutex callbackMutex_;
     DeviceResolver resolver_;
     mutable std::mutex resolverMutex_;
-    mutable std::mutex manualMutex_;
-    std::unordered_map<std::string, SharingDevice> manualPeers_;
     mutable std::mutex receiveDirMutex_;
+    mutable std::mutex receivePathsMutex_;
+    std::condition_variable receivePathsCondition_;
+    std::unordered_map<std::string, std::string> reservedReceiveRoots_;
 
     std::intptr_t listenSocket_ = -1;
     std::thread serverThread_;
+    struct WorkerThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> completed;
+    };
+    std::mutex workersMutex_;
+    std::vector<WorkerThread> workers_;
+    std::counting_semaphore<> connectionSlots_{16};
     std::counting_semaphore<> slots_;
 
     mutable std::mutex sessionsMutex_;

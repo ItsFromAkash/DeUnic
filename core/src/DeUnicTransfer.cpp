@@ -54,15 +54,6 @@ std::uint64_t nowMs() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-void probeDiag(const char* stage, const std::string& detail = {}) {
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, "DeUnicProbe", "%s %s", stage, detail.c_str());
-#else
-    (void)stage;
-    (void)detail;
-#endif
-}
-
 std::string sslErrText() {
     const unsigned long err = ERR_get_error();
     if (err == 0) return "no-ssl-error";
@@ -215,6 +206,15 @@ std::string randomHex(std::size_t bytes) {
         out += hex[byte & 0x0f];
     }
     return out;
+}
+
+bool isPathWithin(const std::filesystem::path& base,
+                  const std::filesystem::path& candidate) {
+    const auto relative = candidate.lexically_relative(base);
+    if (relative.empty() || relative.is_absolute()) return false;
+    for (const auto& component : relative)
+        if (component == "..") return false;
+    return true;
 }
 
 std::string readWholeFile(const std::filesystem::path& path) {
@@ -1024,7 +1024,16 @@ struct TransferManager::Session {
     std::uint64_t lastEmitMs = 0;
     std::uint64_t lastEmitBytes = 0;
     double smoothedBps = 0.0;
+    // Steady-clock time the session first reached a terminal status
+    // (0 while active). Guards the finished-history cap in
+    // pruneFinishedSessionsLocked(). Written under mutex.
+    std::uint64_t finishedAtMs = 0;
 };
+
+bool isTerminalStatus(TransferStatus status) {
+    return status == TransferStatus::Completed || status == TransferStatus::Failed ||
+           status == TransferStatus::Cancelled;
+}
 
 namespace {
 
@@ -1197,12 +1206,12 @@ bool TransferManager::start(EventCallback callback) {
 }
 
 void TransferManager::stop() {
-    if (!running_.exchange(false) && listenSocket_ == kInvalidSocket) {
-        if (serverThread_.joinable()) serverThread_.join();
-        return;
+    const bool wasRunning = running_.exchange(false);
+    receivePathsCondition_.notify_all();
+    if (wasRunning || listenSocket_ != kInvalidSocket) {
+        closeSock(listenSocket_);
+        listenSocket_ = kInvalidSocket;
     }
-    closeSock(listenSocket_);
-    listenSocket_ = kInvalidSocket;
     {
         std::lock_guard<std::mutex> lock(incomingMutex_);
         for (auto& [id, decision] : incomingDecisions_) {
@@ -1236,6 +1245,13 @@ void TransferManager::stop() {
         }
     }
     if (serverThread_.joinable()) serverThread_.join();
+    std::vector<WorkerThread> workers;
+    {
+        std::lock_guard<std::mutex> lock(workersMutex_);
+        workers.swap(workers_);
+    }
+    for (auto& worker : workers)
+        if (worker.thread.joinable()) worker.thread.join();
 }
 
 void TransferManager::setDeviceResolver(DeviceResolver resolver) {
@@ -1243,31 +1259,10 @@ void TransferManager::setDeviceResolver(DeviceResolver resolver) {
     resolver_ = std::move(resolver);
 }
 
-void TransferManager::addManualPeer(const SharingDevice& device) {
-    {
-        std::lock_guard<std::mutex> lock(manualMutex_);
-        manualPeers_[device.id] = device;
-    }
-    TransferEvent event;
-    event.kind = TransferEventKind::DevicesChanged;
-    emit(event);
-}
-
-std::optional<SharingDevice> TransferManager::manualPeer(const std::string& deviceId) const {
-    std::lock_guard<std::mutex> lock(manualMutex_);
-    auto found = manualPeers_.find(deviceId);
-    if (found == manualPeers_.end()) return std::nullopt;
-    return found->second;
-}
-
 std::optional<SharingDevice> TransferManager::resolvePeer(const std::string& peerId) {
-    {
-        std::lock_guard<std::mutex> lock(resolverMutex_);
-        if (resolver_) {
-            if (auto resolved = resolver_(peerId)) return resolved;
-        }
-    }
-    return manualPeer(peerId);
+    std::lock_guard<std::mutex> lock(resolverMutex_);
+    if (resolver_) return resolver_(peerId);
+    return std::nullopt;
 }
 
 void TransferManager::emit(const TransferEvent& event) {
@@ -1279,6 +1274,28 @@ void TransferManager::emit(const TransferEvent& event) {
     if (callback) callback(event);
 }
 
+bool TransferManager::spawnWorker(std::function<void()> worker) {
+    std::lock_guard<std::mutex> lock(workersMutex_);
+    if (!running_) return false;
+    for (auto it = workers_.begin(); it != workers_.end();) {
+        if (it->completed->load()) {
+            if (it->thread.joinable()) it->thread.join();
+            it = workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto completed = std::make_shared<std::atomic<bool>>(false);
+    workers_.push_back({
+        std::thread([worker = std::move(worker), completed] {
+            worker();
+            completed->store(true);
+        }),
+        std::move(completed)
+    });
+    return true;
+}
+
 std::string TransferManager::newId(const char* prefix) {
     return std::string(prefix) + "-" + randomHex(12);
 }
@@ -1288,6 +1305,8 @@ void TransferManager::emitProgress(const std::shared_ptr<Session>& session) {
     {
         std::lock_guard<std::mutex> lock(session->mutex);
         snapshot = session->progress;
+        if (isTerminalStatus(snapshot.status) && session->finishedAtMs == 0)
+            session->finishedAtMs = nowMs();
     }
     snapshot.transferredBytes = session->doneBytes.load();
     TransferEvent event;
@@ -1348,7 +1367,18 @@ void TransferManager::serverLoop() {
         }
         const Sock accepted = raw;
 #endif
-        std::thread([this, accepted] { handleConnection(accepted); }).detach();
+        if (!connectionSlots_.try_acquire_for(std::chrono::milliseconds(200))) {
+            closeSock(accepted);
+            continue;
+        }
+        setSockTimeout(accepted, 5000);
+        if (!spawnWorker([this, accepted] {
+                handleConnection(accepted);
+                connectionSlots_.release();
+            })) {
+            connectionSlots_.release();
+            closeSock(accepted);
+        }
     }
 }
 
@@ -1418,10 +1448,57 @@ std::vector<TransferProgress> TransferManager::transfers() const {
     for (const auto& [id, session] : sessions_) {
         std::lock_guard<std::mutex> slock(session->mutex);
         TransferProgress snapshot = session->progress;
+        if (isTerminalStatus(snapshot.status) && session->finishedAtMs == 0)
+            session->finishedAtMs = nowMs();
         snapshot.transferredBytes = session->doneBytes.load();
         result.push_back(std::move(snapshot));
     }
     return result;
+}
+
+void TransferManager::pruneFinishedSessionsLocked(std::size_t keepFinished) {
+    std::vector<std::pair<std::uint64_t, std::string>> finished;
+    for (const auto& [id, session] : sessions_) {
+        std::lock_guard<std::mutex> slock(session->mutex);
+        if (isTerminalStatus(session->progress.status))
+            finished.emplace_back(session->finishedAtMs, id);
+    }
+    if (finished.size() <= keepFinished) return;
+    std::sort(finished.begin(), finished.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = keepFinished; i < finished.size(); ++i)
+        sessions_.erase(finished[i].second);
+}
+
+bool TransferManager::dismissTransfer(const std::string& transferId) {
+    std::lock_guard<std::mutex> lock(sessionsMutex_);
+    auto found = sessions_.find(transferId);
+    if (found == sessions_.end()) return false;
+    {
+        std::lock_guard<std::mutex> slock(found->second->mutex);
+        if (!isTerminalStatus(found->second->progress.status)) return false;
+    }
+    sessions_.erase(found);
+    return true;
+}
+
+std::size_t TransferManager::clearFinishedTransfers() {
+    std::lock_guard<std::mutex> lock(sessionsMutex_);
+    std::size_t removed = 0;
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        bool terminal = false;
+        {
+            std::lock_guard<std::mutex> slock(it->second->mutex);
+            terminal = isTerminalStatus(it->second->progress.status);
+        }
+        if (terminal) {
+            it = sessions_.erase(it);
+            ++removed;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 bool TransferManager::cancelTransfer(const std::string& transferId) {
@@ -1439,6 +1516,7 @@ bool TransferManager::cancelTransfer(const std::string& transferId) {
 }
 
 bool TransferManager::retryTransfer(const std::string& transferId) {
+    if (!running_) return false;
     std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
@@ -1449,9 +1527,10 @@ bool TransferManager::retryTransfer(const std::string& transferId) {
     {
         std::lock_guard<std::mutex> lock(session->mutex);
         if (session->progress.outgoing == false) return false;
-        if (session->progress.status == TransferStatus::Transferring ||
-            session->progress.status == TransferStatus::WaitingForApproval ||
-            session->progress.status == TransferStatus::Preparing)
+        // Only a failed or cancelled outgoing transfer may be retried.
+        // Retrying a completed one would silently re-send the files.
+        if (session->progress.status != TransferStatus::Failed &&
+            session->progress.status != TransferStatus::Cancelled)
             return false;
         session->progress.status = TransferStatus::Pending;
         session->progress.error.clear();
@@ -1460,16 +1539,22 @@ bool TransferManager::retryTransfer(const std::string& transferId) {
         session->lastEmitMs = 0;
         session->lastEmitBytes = 0;
         session->smoothedBps = 0;
+        session->finishedAtMs = 0;
     }
     session->cancelled = false;
     session->doneBytes = 0;
-    std::thread([this, session] { runOutgoingSession(session); }).detach();
+    if (!spawnWorker([this, session] { runOutgoingSession(session); })) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->progress.status = TransferStatus::Failed;
+        session->progress.error = "Transfer service is stopped.";
+        return false;
+    }
     return true;
 }
 
 std::string TransferManager::sendTo(const std::string& peerId,
                                    const std::vector<std::filesystem::path>& sources) {
-    if (sources.empty()) return {};
+    if (!running_ || sources.empty()) return {};
     auto session = std::make_shared<Session>();
     session->sources = buildTransferSources(sources);
     if (session->sources.empty()) return {};
@@ -1488,83 +1573,19 @@ std::string TransferManager::sendTo(const std::string& peerId,
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         sessions_[transferId] = session;
+        pruneFinishedSessionsLocked();
     }
     emitProgress(session);
-    std::thread([this, session] { runOutgoingSession(session); }).detach();
+    if (!spawnWorker([this, session] { runOutgoingSession(session); })) {
+        std::lock_guard<std::mutex> lock(sessionsMutex_);
+        sessions_.erase(transferId);
+        return {};
+    }
     return transferId;
 }
 
-bool TransferManager::probeManualPeer(const std::string& address, std::uint16_t port,
-                                      SharingDevice& out) {
-    Sock sock = connectTcp(address, port, 10000);
-    if (sock == kInvalidSocket) {
-        probeDiag("connectTcp failed", address + ":" + std::to_string(port));
-        return false;
-    }
-    auto tls = makeClientTls(identity_, pairing_, true);
-    if (!tls) {
-        probeDiag("makeClientTls failed", sslErrText());
-        closeSock(sock);
-        return false;
-    }
-    SSL_set_fd(tls->ssl, static_cast<int>(sock));
-    if (SSL_connect(tls->ssl) != 1) {
-        probeDiag("SSL_connect failed", sslErrText());
-        closeSock(sock);
-        return false;
-    }
-    const std::atomic<bool> never{false};
-    JsonValue hello = makeHello(identity_.deviceId, config_.deviceName, config_.platform,
-                                "probe", config_.listenPort, identity_.fingerprint);
-    if (!sendControl(tls->ssl, hello, &never)) {
-        probeDiag("sendHello failed", sslErrText());
-        closeSock(sock);
-        return false;
-    }
-    ReceivedFrame frame;
-    const bool readOk = [&]() {
-        unsigned char header[4];
-        if (!sslReadAll(tls->ssl, header, sizeof(header), &never)) return false;
-        std::uint32_t total = (static_cast<std::uint32_t>(header[0]) << 24) |
-                              (static_cast<std::uint32_t>(header[1]) << 16) |
-                              (static_cast<std::uint32_t>(header[2]) << 8) |
-                              static_cast<std::uint32_t>(header[3]);
-        if (total == 0 || total > kMaxFramePayload) return false;
-        unsigned char type = 0;
-        if (!sslReadAll(tls->ssl, &type, 1, &never)) return false;
-        frame.type = type;
-        frame.payload.assign(total - 1, '\0');
-        return sslReadAll(tls->ssl, frame.payload.data(), frame.payload.size(), &never);
-    }();
-    closeSock(sock);
-    if (!readOk || frame.type != kFrameControl) {
-        probeDiag("readAck failed", "readOk=" + std::to_string(readOk) +
-                                        " type=" + std::to_string(frame.type) +
-                                        " len=" + std::to_string(frame.payload.size()) +
-                                        " err=" + sslErrText());
-        return false;
-    }
-    auto parsed = parseJson(frame.payload);
-    if (!parsed || strField(*parsed, "type") != "hello_ack") {
-        probeDiag("ack parse failed", frame.payload.substr(0, 160));
-        return false;
-    }
-    out.id = strField(*parsed, "deviceId");
-    out.name = strField(*parsed, "name", out.id);
-    out.platform = strField(*parsed, "platform", "Unknown");
-    out.address = address;
-    const auto portValue = parsed->find("transferPort");
-    out.transferPort = portValue ? static_cast<std::uint16_t>(portValue->asUint()) : port;
-    out.fingerprint = strField(*parsed, "fingerprint");
-    if (out.fingerprint.empty()) out.fingerprint = peerFingerprint(*tls);
-    out.lastSeenMs = nowMs();
-    const bool accepted = !out.id.empty() && out.id != identity_.deviceId;
-    probeDiag(accepted ? "probe ok" : "ack id rejected",
-              out.id + " name=" + out.name);
-    return accepted;
-}
-
 bool TransferManager::requestPairing(const std::string& peerId) {
+    if (!running_) return false;
     auto peer = resolvePeer(peerId);
     if (!peer) return false;
     const unsigned char codeBytes[4] = {0, 0, 0, 0};
@@ -1577,7 +1598,7 @@ bool TransferManager::requestPairing(const std::string& peerId) {
     std::ostringstream codeStream;
     codeStream << std::setw(6) << std::setfill('0') << (numeric % 1000000);
     const std::string code = codeStream.str();
-    std::thread([this, peer = *peer, code] {
+    return spawnWorker([this, peer = *peer, code] {
         std::string peerName;
         const bool accepted = runPairingClient(peer, code, peerName);
         PairingRequestInfo info;
@@ -1598,8 +1619,7 @@ bool TransferManager::requestPairing(const std::string& peerId) {
         resolved.kind = TransferEventKind::PairingResolved;
         resolved.pairing = info;
         emit(resolved);
-    }).detach();
-    return true;
+    });
 }
 
 bool TransferManager::runPairingClient(const SharingDevice& peer, const std::string& code,
@@ -1723,10 +1743,10 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
         if (session->progress.peerName == session->progress.peerId)
             session->progress.peerName = peer->name;
     }
-    if (!pairing_.isPaired(peer->id)) {
-        setStatus(TransferStatus::Failed, "Device is not paired. Pair the device first.");
-        return;
-    }
+    // No pre-pairing gate: any nearby device may offer a transfer, and the
+    // receiver's Accept is the trust decision (it records the peer's TLS
+    // fingerprint). Pairing remains available as an explicit alternative.
+    const bool wasPaired = pairing_.isPaired(peer->id);
 
     setStatus(TransferStatus::Preparing);
     Sock sock = connectTcp(peer->address, peer->transferPort, 10000);
@@ -1735,7 +1755,7 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
         return;
     }
     session->socket = sock;
-    auto tls = makeClientTls(identity_, pairing_, false);
+    auto tls = makeClientTls(identity_, pairing_, true);
     if (!tls) {
         closeSock(sock);
         session->socket = kInvalidSocket;
@@ -1821,6 +1841,18 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
         failWith(error.empty() ? "Receiver did not accept the transfer." : error);
         return;
     }
+    if (!wasPaired) {
+        const std::string captured = peerFingerprint(*tls);
+        if (!captured.empty()) {
+            pairing_.trust(peer->id, captured, peer->name);
+            TransferEvent pairedEvent;
+            pairedEvent.kind = TransferEventKind::Paired;
+            pairedEvent.peerId = peer->id;
+            pairedEvent.peerName = peer->name;
+            pairedEvent.fingerprint = captured;
+            emit(pairedEvent);
+        }
+    }
 
     bool slotAcquired = false;
     while (running_ && !session->cancelled.load()) {
@@ -1883,8 +1915,14 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
                 return;
             }
             ReceivedFrame itemReply;
-            if (!readFrameTyped(tls->ssl, itemReply, &session->cancelled)) {
+            if (!readFrameTyped(tls->ssl, itemReply, &session->cancelled) ||
+                itemReply.type != kFrameControl) {
                 failWith("Connection lost.");
+                return;
+            }
+            auto itemReplyJson = parseJson(itemReply.payload);
+            if (!itemReplyJson || strField(*itemReplyJson, "type") != "item_ok") {
+                failWith("Receiver protocol error.");
                 return;
             }
             continue;
@@ -1935,7 +1973,9 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
         session->doneBytes += offset;
         if (offset > 0) input.seekg(static_cast<std::streamoff>(offset));
 
-        std::uint64_t remaining = source.item.size - offset;
+        std::uint64_t attemptBytes = offset;
+        for (int hashAttempt = 0;; ++hashAttempt) {
+        std::uint64_t remaining = source.item.size - (hashAttempt == 0 ? offset : 0);
         std::array<char, kChunkSize> buffer{};
         int zeroStreak = 0;
         while (remaining > 0) {
@@ -1962,6 +2002,7 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
                 return;
             }
             session->doneBytes += static_cast<std::uint64_t>(count);
+            attemptBytes += static_cast<std::uint64_t>(count);
             remaining -= static_cast<std::uint64_t>(count);
             const std::uint64_t now = nowMs();
             if (now - lastReportMs >= 250) {
@@ -2004,13 +2045,38 @@ void TransferManager::runOutgoingSession(std::shared_ptr<Session> session) {
         auto itemParsed = parseJson(itemReply.payload);
         const std::string itemType = itemParsed ? strField(*itemParsed, "type") : "";
         if (itemType == "item_bad") {
-            failWith("Integrity check failed for " + source.item.relativePath);
-            return;
+            if (hashAttempt >= 2) {
+                failWith("Integrity check failed for " + source.item.relativePath);
+                return;
+            }
+            // Receiver truncated its partial file and is ready for a fresh
+            // copy of this item; rewind and stream it again.
+            ReceivedFrame readyAgain;
+            if (!readFrameTyped(tls->ssl, readyAgain, &session->cancelled) ||
+                readyAgain.type != kFrameControl) {
+                failWith("Connection lost.");
+                return;
+            }
+            auto readyAgainParsed = parseJson(readyAgain.payload);
+            if (!readyAgainParsed ||
+                strField(*readyAgainParsed, "type") != "item_ready" ||
+                uintField(*readyAgainParsed, "offset") != 0) {
+                failWith("Receiver protocol error.");
+                return;
+            }
+            session->doneBytes -= attemptBytes;
+            attemptBytes = 0;
+            hasher.reset();
+            input.clear();
+            input.seekg(0);
+            continue;
         }
         if (itemType != "item_ok") {
             failWith("Receiver protocol error.");
             return;
         }
+        break;
+        } // hashAttempt loop
     }
 
     JsonValue end = JsonValue::makeObject();
@@ -2144,14 +2210,7 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
         return;
     }
 
-    if (!pairing_.isTrustedDevice(peerId, certFingerprint)) {
-        JsonValue error = JsonValue::makeObject();
-        error.object["type"] = JsonValue::makeString("error");
-        error.object["message"] = JsonValue::makeString("Unpaired device.");
-        (void)sendControl(pairingTls->ssl, error, &never);
-        closeSock(sock);
-        return;
-    }
+    // Unpaired peers may still offer; the user prompt below is the gate.
 
     JsonValue ack = JsonValue::makeObject();
     ack.object["type"] = JsonValue::makeString("hello_ack");
@@ -2220,6 +2279,7 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         sessions_[session->progress.transferId] = session;
+        pruneFinishedSessionsLocked();
     }
 
     auto decision = std::make_shared<PendingDecision>();
@@ -2250,6 +2310,10 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             std::lock_guard<std::mutex> lock(session->mutex);
             session->progress.status = status;
             session->progress.error = error;
+            // Keep the snapshot counters in sync with the atomic counter so
+            // the resolved event reports the real final byte count (100%)
+            // instead of the stale 0 from Session creation.
+            session->progress.transferredBytes = session->doneBytes.load();
             session->progress.bytesPerSecond = 0;
             session->progress.etaSeconds = status == TransferStatus::Completed ? 0 : -1;
             session->progress.currentItem.clear();
@@ -2275,6 +2339,11 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
         return;
     }
 
+    if (accepted && !certFingerprint.empty() && !peerId.empty()) {
+        // Trust-on-accept: accepting this offer trusts the peer's key for
+        // future transfers (the same device is then shown as "Paired").
+        pairing_.trust(peerId, certFingerprint, peerName);
+    }
     JsonValue acceptMsg = JsonValue::makeObject();
     acceptMsg.object["type"] = JsonValue::makeString("offer_accepted");
     if (!sendControl(pairingTls->ssl, acceptMsg, &session->cancelled)) {
@@ -2303,9 +2372,24 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
     } slotGuard{slots_};
 
     const std::filesystem::path receiveBase = receiveDir();
-    std::filesystem::create_directories(receiveBase);
+    std::error_code receiveError;
+    std::filesystem::create_directories(receiveBase, receiveError);
+    if (receiveError) {
+        JsonValue result = JsonValue::makeObject();
+        result.object["type"] = JsonValue::makeString("transfer_result");
+        result.object["success"] = JsonValue::makeBool(false);
+        result.object["message"] = JsonValue::makeString("Could not create the download folder.");
+        (void)sendControl(pairingTls->ssl, result, &never);
+        finishSession(TransferStatus::Failed, "Could not create the download folder.");
+        closeSock(sock);
+        session->socket = kInvalidSocket;
+        return;
+    }
     std::map<std::string, std::string> rootRemap;
+    std::vector<std::string> reservedRoots;
+    bool reservationStopped = false;
     {
+        std::unique_lock<std::mutex> reserveLock(receivePathsMutex_);
         std::unordered_set<std::string> usedRoots;
         for (const auto& item : offer.items) {
             const std::filesystem::path parsed(item.relativePath);
@@ -2314,20 +2398,60 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             const std::string root = begin->string();
             if (rootRemap.count(root)) continue;
             std::string chosen = root;
-            if (std::filesystem::exists(receiveBase / root)) {
-                for (int i = 2;; ++i) {
-                    std::string candidate = root + " (" + std::to_string(i) + ")";
-                    if (!std::filesystem::exists(receiveBase / candidate) &&
-                        !usedRoots.count(candidate)) {
-                        chosen = candidate;
-                        break;
-                    }
+            int suffix = 2;
+            while (true) {
+                auto reserved = reservedReceiveRoots_.find(chosen);
+                while (reserved != reservedReceiveRoots_.end() &&
+                       reserved->second == transferId && running_) {
+                    receivePathsCondition_.wait(reserveLock);
+                    reserved = reservedReceiveRoots_.find(chosen);
                 }
+                if (!running_) {
+                    reservationStopped = true;
+                    break;
+                }
+                if (!std::filesystem::exists(receiveBase / chosen) &&
+                    !usedRoots.count(chosen) &&
+                    reserved == reservedReceiveRoots_.end()) {
+                    break;
+                }
+                chosen = root + " (" + std::to_string(suffix++) + ")";
             }
+            if (reservationStopped) break;
             usedRoots.insert(chosen);
+            reservedReceiveRoots_[chosen] = transferId;
+            reservedRoots.push_back(chosen);
             rootRemap[root] = chosen;
         }
     }
+    if (reservationStopped) {
+        finishSession(TransferStatus::Cancelled, "Cancelled.");
+        closeSock(sock);
+        session->socket = kInvalidSocket;
+        return;
+    }
+    struct ReceiveRootGuard {
+        std::mutex& mutex;
+        std::condition_variable& condition;
+        std::unordered_map<std::string, std::string>& reserved;
+        const std::vector<std::string>& roots;
+        const std::string& transferId;
+        ~ReceiveRootGuard() {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto& root : roots) {
+                auto found = reserved.find(root);
+                if (found != reserved.end() && found->second == transferId)
+                    reserved.erase(found);
+            }
+            condition.notify_all();
+        }
+    } receiveRootGuard{
+        receivePathsMutex_,
+        receivePathsCondition_,
+        reservedReceiveRoots_,
+        reservedRoots,
+        transferId
+    };
     auto resolveDest = [&](const std::string& relativePath) {
         std::filesystem::path parsed(relativePath);
         auto begin = parsed.begin();
@@ -2349,9 +2473,7 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             : receiveBase / mapped / rest;
         const auto base = std::filesystem::weakly_canonical(receiveBase);
         const auto canonical = std::filesystem::weakly_canonical(dest);
-        const std::string baseStr = base.generic_string();
-        const std::string destStr = canonical.generic_string();
-        if (destStr.rfind(baseStr, 0) != 0) return std::filesystem::path{};
+        if (!isPathWithin(base, canonical)) return std::filesystem::path{};
         return dest;
     };
 
@@ -2386,7 +2508,12 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             break;
         }
         auto header = parseJson(headerFrame.payload);
-        if (!header || strField(*header, "type") != "item_header") {
+        if (!header || strField(*header, "type") != "item_header" ||
+            uintField(*header, "index") != index ||
+            strField(*header, "relativePath") != item.relativePath ||
+            uintField(*header, "size") != item.size ||
+            (header->find("directory") &&
+             header->find("directory")->asBool() != item.directory)) {
             failure = "Protocol error.";
             ok = false;
             break;
@@ -2395,6 +2522,11 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
         if (item.directory) {
             std::error_code ec;
             std::filesystem::create_directories(finalPath, ec);
+            if (ec || !std::filesystem::is_directory(finalPath, ec)) {
+                failure = "Could not create folder: " + item.relativePath;
+                ok = false;
+                break;
+            }
             JsonValue ready = JsonValue::makeObject();
             ready.object["type"] = JsonValue::makeString("item_ready");
             ready.object["offset"] = JsonValue::makeNumber(0);
@@ -2477,7 +2609,11 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
         std::uint64_t receivedInItem = offset;
         bool itemDone = false;
         std::string expectedSha;
-        while (!itemDone && ok) {
+        int hashRetries = 0;
+        bool itemFinalized = false;
+        while (!itemFinalized && ok) {
+            itemDone = false;
+            while (!itemDone && ok) {
             ReceivedFrame frame;
             if (!readFrameTyped(pairingTls->ssl, frame, &session->cancelled)) {
                 failure = session->cancelled.load() ? "Cancelled." : "Connection lost.";
@@ -2572,23 +2708,64 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             break;
         }
         output.flush();
+        bool outputOk = static_cast<bool>(output);
         output.close();
+        outputOk = outputOk && !output.fail();
 
         if (!ok) break;
+        if (!outputOk) {
+            failure = "Could not flush received file: " + item.relativePath;
+            ok = false;
+            break;
+        }
         if (receivedInItem != item.size) {
             failure = "Incomplete file: " + item.relativePath;
             ok = false;
             break;
         }
         const std::string actualSha = hasher.finish();
-        if (!expectedSha.empty() && actualSha != expectedSha) {
+        const bool validExpectedSha =
+            expectedSha.size() == 64 &&
+            std::all_of(expectedSha.begin(), expectedSha.end(), [](unsigned char ch) {
+                return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+            });
+        const std::string persistedSha = sha256File(partPath);
+        if (!validExpectedSha || actualSha != expectedSha ||
+            persistedSha.empty() || persistedSha != expectedSha) {
             JsonValue bad = JsonValue::makeObject();
             bad.object["type"] = JsonValue::makeString("item_bad");
             bad.object["index"] = JsonValue::makeNumber(static_cast<double>(index));
             (void)sendControl(pairingTls->ssl, bad, &session->cancelled);
-            failure = "SHA-256 verification failed for " + item.relativePath;
-            ok = false;
-            break;
+            if (hashRetries >= 2) {
+                failure = "SHA-256 verification failed for " + item.relativePath;
+                ok = false;
+                break;
+            }
+            // Retry: drop the corrupt partial file, tell the sender to
+            // re-stream this item from byte 0, and keep reading frames.
+            ++hashRetries;
+            std::filesystem::remove(partPath, ec);
+            output.open(partPath, std::ios::binary | std::ios::trunc);
+            if (!output) {
+                failure = "Could not restart file: " + item.relativePath;
+                ok = false;
+                break;
+            }
+            session->doneBytes -= receivedInItem;
+            receivedInItem = 0;
+            offset = 0;
+            hasher.reset();
+            expectedSha.clear();
+            JsonValue readyAgain = JsonValue::makeObject();
+            readyAgain.object["type"] = JsonValue::makeString("item_ready");
+            readyAgain.object["offset"] = JsonValue::makeNumber(0);
+            readyAgain.object["prefixSha256"] = JsonValue::makeString("");
+            if (!sendControl(pairingTls->ssl, readyAgain, &session->cancelled)) {
+                failure = "Connection lost.";
+                ok = false;
+                break;
+            }
+            continue;
         }
         std::filesystem::remove(finalPath, ec);
         std::filesystem::rename(partPath, finalPath, ec);
@@ -2605,11 +2782,25 @@ void TransferManager::handleConnection(std::intptr_t rawSocket) {
             ok = false;
             break;
         }
+        itemFinalized = true;
+        } // while (!itemFinalized && ok)
     }
 
     if (ok) {
         ReceivedFrame endFrame;
-        (void)readFrameTyped(pairingTls->ssl, endFrame, &session->cancelled);
+        if (!readFrameTyped(pairingTls->ssl, endFrame, &session->cancelled) ||
+            endFrame.type != kFrameControl) {
+            ok = false;
+            failure = session->cancelled.load() ? "Cancelled." : "Connection lost before completion.";
+        } else {
+            auto end = parseJson(endFrame.payload);
+            if (!end || strField(*end, "type") != "transfer_end") {
+                ok = false;
+                failure = "Sender did not confirm the end of the transfer.";
+            }
+        }
+    }
+    if (ok) {
         JsonValue result = JsonValue::makeObject();
         result.object["type"] = JsonValue::makeString("transfer_result");
         result.object["success"] = JsonValue::makeBool(true);

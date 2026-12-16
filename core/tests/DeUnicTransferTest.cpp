@@ -1,5 +1,6 @@
 #include "DeUnicTransfer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -134,14 +135,53 @@ int main() {
             single << "single file payload";
         }
 
-        // 1) Unpaired send must fail.
+        // 1) An unpaired device may offer a transfer; the receiver's Reject
+        //    cancels it and does not trust the device.
         {
             const std::string txId = managerA.sendTo(idB, {srcRoot / "single.txt"});
             expect(!txId.empty(), "send should create a session");
+            std::string incomingId;
+            waitFor([&] {
+                const auto pending = managerB.pendingIncoming();
+                if (!pending.empty()) {
+                    incomingId = pending.front().incomingId;
+                    return true;
+                }
+                return false;
+            }, 15000, "unpaired offer reaches receiver prompt");
+            managerB.respondIncoming(incomingId, false);
             waitFor([&] {
                 const auto p = findTransfer(managerA.transfers(), txId);
-                return p.status == deunic::TransferStatus::Failed;
-            }, 15000, "unpaired send failure");
+                return p.status == deunic::TransferStatus::Cancelled;
+            }, 15000, "rejected unpaired send becomes cancelled");
+            expect(!managerB.isPaired(idA), "rejected peer must not become trusted");
+            expect(!managerA.isPaired(idB), "sender must not trust a rejecting peer");
+        }
+
+        // 1b) Accepting an offer from an unpaired device completes the
+        //     transfer and trusts that device on both sides.
+        {
+            const std::string txId = managerA.sendTo(idB, {srcRoot / "single.txt"});
+            expect(!txId.empty(), "unpaired send should create a session");
+            std::string incomingId;
+            waitFor([&] {
+                const auto pending = managerB.pendingIncoming();
+                if (!pending.empty()) {
+                    incomingId = pending.front().incomingId;
+                    return true;
+                }
+                return false;
+            }, 15000, "unpaired offer for accept test");
+            managerB.respondIncoming(incomingId, true);
+            waitFor([&] {
+                const auto p = findTransfer(managerA.transfers(), txId);
+                return p.status == deunic::TransferStatus::Completed;
+            }, 30000, "unpaired accepted transfer completes");
+            expect(managerB.isPaired(idA), "receiver must trust an accepted peer");
+            expect(managerA.isPaired(idB), "sender must trust an accepting peer");
+            expect(deunic::sha256File(base / "b-recv" / "single.txt") ==
+                       deunic::sha256File(srcRoot / "single.txt"),
+                   "unpaired accepted file hash must match source");
         }
 
         // 2) Pairing with matching codes.
@@ -216,7 +256,61 @@ int main() {
                    "hello.txt hash must match");
         }
 
-        // 4) Receiver reject.
+        // 4) The same protocol must work in the opposite direction.
+        {
+            const std::string txId = managerB.sendTo(idA, {srcRoot / "single.txt"});
+            expect(!txId.empty(), "reverse-direction send should create a session");
+            std::string incomingId;
+            waitFor([&] {
+                const auto pending = managerA.pendingIncoming();
+                if (pending.empty()) return false;
+                incomingId = pending.front().incomingId;
+                expect(pending.front().senderId == idB,
+                       "reverse offer must identify the Android-side peer");
+                return true;
+            }, 15000, "reverse-direction incoming offer");
+            managerA.respondIncoming(incomingId, true);
+            waitFor([&] {
+                return findTransfer(managerB.transfers(), txId).status ==
+                       deunic::TransferStatus::Completed;
+            }, 30000, "reverse-direction transfer completion");
+            expect(deunic::sha256File(base / "a-recv" / "single.txt") ==
+                       deunic::sha256File(srcRoot / "single.txt"),
+                   "reverse-direction file hash must match source");
+        }
+
+        // 5) Concurrent same-name transfers must not collide at the receiver.
+        {
+            const std::string firstId = managerA.sendTo(idB, {srcRoot / "single.txt"});
+            const std::string secondId = managerA.sendTo(idB, {srcRoot / "single.txt"});
+            expect(!firstId.empty() && !secondId.empty(), "concurrent sends should start");
+            std::vector<std::string> incomingIds;
+            waitFor([&] {
+                for (const auto& offer : managerB.pendingIncoming()) {
+                    if (std::find(incomingIds.begin(), incomingIds.end(), offer.incomingId) ==
+                        incomingIds.end()) {
+                        incomingIds.push_back(offer.incomingId);
+                    }
+                }
+                return incomingIds.size() == 2;
+            }, 15000, "both concurrent offers");
+            for (const auto& incomingId : incomingIds)
+                managerB.respondIncoming(incomingId, true);
+            waitFor([&] {
+                const auto first = findTransfer(managerA.transfers(), firstId).status;
+                const auto second = findTransfer(managerA.transfers(), secondId).status;
+                return first == deunic::TransferStatus::Completed &&
+                       second == deunic::TransferStatus::Completed;
+            }, 30000, "concurrent transfer completion");
+            expect(deunic::sha256File(base / "b-recv" / "single.txt (3)") ==
+                       deunic::sha256File(srcRoot / "single.txt"),
+                   "first concurrent destination must preserve its contents");
+            expect(deunic::sha256File(base / "b-recv" / "single.txt (4)") ==
+                       deunic::sha256File(srcRoot / "single.txt"),
+                   "second concurrent destination must preserve its contents");
+        }
+
+        // 6) Receiver reject.
         {
             const std::string txId = managerA.sendTo(idB, {srcRoot / "single.txt"});
             std::string incomingId;
@@ -235,7 +329,7 @@ int main() {
             }, 15000, "rejected transfer becomes cancelled");
         }
 
-        // 5) Cancel mid-transfer then resume via retry.
+        // 7) Cancel mid-transfer then resume via retry.
         const auto bigPath = srcRoot / "big.bin";
         writePatternFile(bigPath, 96ull * 1024 * 1024, 42);
         {
@@ -288,7 +382,7 @@ int main() {
             expect(!fs::exists(partPath), "partial file must be finalized after resume");
         }
 
-        // 6) Download location: validation, persistence across restart, transfer into it.
+        // 8) Download location: validation, persistence across restart, transfer into it.
         {
             std::string error;
             const auto customDir = base / "custom-downloads" / "nested";
@@ -359,6 +453,40 @@ int main() {
             expect(managerB2.receiveDir() == fs::weakly_canonical(customDir),
                    "download location remembered across restart");
             managerB2.stop();
+        }
+
+        // 9) Finished-history lifecycle: completed transfers cannot be
+        //    retried (that would silently re-send), but can be dismissed;
+        //    clearing removes all remaining finished entries.
+        {
+            std::string completedId;
+            for (const auto& p : managerA.transfers())
+                if (p.outgoing && p.status == deunic::TransferStatus::Completed) {
+                    completedId = p.transferId;
+                    break;
+                }
+            expect(!completedId.empty(), "a completed outgoing transfer exists");
+            expect(!managerA.retryTransfer(completedId),
+                   "completed transfer must not be retryable");
+            expect(managerA.dismissTransfer(completedId),
+                   "completed transfer can be dismissed");
+            expect(!managerA.dismissTransfer(completedId),
+                   "dismissing again finds nothing");
+            expect(!managerA.dismissTransfer("tx-does-not-exist"),
+                   "unknown transfer cannot be dismissed");
+            bool stillListed = false;
+            for (const auto& p : managerA.transfers())
+                if (p.transferId == completedId) stillListed = true;
+            expect(!stillListed, "dismissed transfer leaves the history");
+
+            const std::size_t removed = managerA.clearFinishedTransfers();
+            expect(removed > 0, "clearing removes finished transfers");
+            for (const auto& p : managerA.transfers()) {
+                expect(p.status != deunic::TransferStatus::Completed &&
+                           p.status != deunic::TransferStatus::Failed &&
+                           p.status != deunic::TransferStatus::Cancelled,
+                       "no finished transfers remain after clear");
+            }
         }
 
         managerA.stop();
